@@ -54,7 +54,7 @@ Cua Driver 自身需要：0.31.0 或更新（`cua-driver status`），常驻守�
 | 读会话列表 / 读消息 | 后台，零前台 |
 | 写文字进输入框 | 后台（UIA 写值，`effect: confirmed`） |
 | **发送**（点击输入框右侧的 `发送` 按钮，前台点击） | **约 120–190ms 瞬时激活，焦点自动归还** |
-| 按回车发送（无 delivery mode） | 后台，但**微信直接忽略**：驱动回"✅ 已发送"，文字还在输入框 |
+| 按回车发送（无 delivery mode） | 后台，驱动回 `unverifiable`；**2026-10-06 复测：15 轮全部真的发出去了**，但驱动无法自证、且偶尔自行激活窗口（见下） |
 | 按回车发送（`foreground`） | 能发出去，但**焦点不归还**（实测 10.5s 后微信仍在前台）→ 已不再使用 |
 | **切换会话** | **150–300ms 的瞬时前台激活**（既不是"点了就长期占用"，也不是"不抢"） |
 | 发文件 | 粘贴必须前台，一次点击 |
@@ -65,7 +65,7 @@ Cua Driver 自身需要：0.31.0 或更新（`cua-driver status`），常驻守�
 
 | 发送方式 | 发出去了吗 | 前台代价 |
 |---|---|---|
-| `press_key key=return`（无 delivery mode，PostMessage） | **没有**（微信忽略；驱动却报成功） | 零 |
+| `press_key key=return`（无 delivery mode，PostMessage） | **发出去了**（2026-10-06 复测 15 轮全中；2026-10-02 那次测到的是没发出去） | 零，但**不可验证**：驱动回 `effect: unverifiable` + `escalation → foreground`，且 5 轮里有 2 轮自行做了 ~130ms 的激活（归还）；不重新停放前台时曾抢走不还 |
 | `press_key key=return delivery_mode=foreground`（SendInput） | 发出去了 | **抢走且不归还**：全程 10544ms，采样结束时微信仍在前台 |
 | **点击 `发送` 按钮 `delivery_mode=foreground`** | 发出去了 | **190ms 后归还**（同一次运行里切换会话是 126ms 后归还，合计 311ms） |
 
@@ -94,6 +94,16 @@ Cua Driver 自身需要：0.31.0 或更新（`cua-driver status`），常驻守�
 所以：**当前客户端上做不到"完全零前台"的切换。** 能保证的是"已打开的会话里发送只花 ~150ms 且归还焦点"与"读取零前台"；切换必须付一次约 150–300ms 的瞬时激活（若用户此刻正在打字，那 150ms 内的击键可能被投给微信——这是真实代价，不粉饰）。
 
 方法上有一条硬教训：**判断"抢不抢前台"必须用高频采样**。只在动作前后各采一次会得出"没抢"的错误结论——我第一版守卫就是这么被骗过去的，151ms 正好落在两次采样之间。
+
+### 为什么"完全零前台"在原理上做不到（2026-10-06 复测后的归因）
+
+不是"微信不接受后台输入"这么简单，是三层叠在一起：
+
+1. **Win32 层**：键盘可以"骗"——`PostMessage(WM_KEYDOWN)` 进目标线程队列，微信的 Qt 编辑器**有时**接受（复测 15 轮全部发出）；指针骗不了——Qt 的会话列表靠真实命中测试处理点击，posted 点击 100% 被忽略；而跨进程把键盘焦点交给别人进程的控件**必须先 `SetForegroundWindow`**，那本身就是抢前台。
+2. **驱动层**：cua-driver 对**每一次**后台投递都回 `effect: unverifiable` + `escalation {reason: delivery_failed, target: foreground}`——它自己承认无法验证。官方称"元素·后台（UIA Invoke）"是唯一能自证的档，而这一档对微信整体失效（连登录窗 role=`Button` 的「进入微信」做后台 Invoke 都只回 `unverifiable` 且无反应）。可自证的档不存在，驱动偶尔自己爬上前台档是自洽的；而 0.31.0 的**归还**不可靠（上游 open issue [#2206](https://github.com/trycua/cua/issues/2206)，0.33.1 才修 `drain Windows foreground input before restoring focus`）。
+3. **本项目层**：所以发送主路径选"一次前台换行"不是因为它零成本，而是因为**前台档可测量、后台档不可验证**。真零前台要 UIAccess 助手，被未签名二进制（上游 open issue [#2066](https://github.com/trycua/cua/issues/2066)）挡住。
+
+完整逐路由表、传输层与坐标系两个坑、50ms 采样数字：`.agents/notes/proposed/bug-fix/2026-10-06-cua-background-delivery-unverifiable.md`。
 
 ### 最终成本模型（2026-10-02 收尾）
 

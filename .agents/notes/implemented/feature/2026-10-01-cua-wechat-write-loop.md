@@ -310,6 +310,8 @@ session '<label>' to start it again, or use a new session label.
 
 于是发送主路径改成"后台写值 + 一次前台换行"，点 `发送` 按钮作为重试梯级（微信可被配置成 Ctrl+Enter 发送，那时换行只是插入换行符：输入框仍留着 `text\n`，`sendVerdict` 因此容忍结尾换行，`send-again` 跳过换行改点按钮），没有按钮时才退回前台回车。**那个"报了成功却没发出去"的模式彻底不用了。**
 
+**2026-10-06 复测的归因更正：** 上表第 1 行把"后台回车无效"记成**微信忽略**。独立探针重测得到相反观察——`press_key return`（`delivery_mode:"background"`，targeting composer）**15 轮里全部真的发出去了**，而驱动对每一次都只回 `effect: unverifiable` + `escalation {reason: delivery_failed, target: foreground}`。所以这一档不是"客户端拒绝"，而是**驱动无法自证**；它还会偶尔自行爬上前台档（实测 2/5 轮出现 131/136ms 激活并归还，不重新停放前台的那一轮抢走未还）。**主路径不变**（前台换行仍是唯一可测量的档），但理由改写成"后台档不可验证，换几百毫秒不划算"。逐路由结果、传输层与坐标系两个坑、完整采样数字见 [Cua 的后台投递不可验证](../../proposed/bug-fix/2026-10-06-cua-background-delivery-unverifiable.md)。
+
 **顺带修掉的两处：**
 - **最小化不再是死路**：旧策略是"拒绝 + 延迟"（因为当时只知道 `bring_to_front` 能恢复、而它会一直留在前台）。实测 `ShowWindow(SW_SHOWNOACTIVATE)` 恢复窗口后**前台 pid 不变**（两次），于是改成"静默恢复后继续发送"。之前操作者把微信最小化过一次，整个通道哑掉：处理中和回复都发不出去。
 - **"处理中"的两段延迟都砍了**：读会话轮询 3000ms → 1500ms（新增 `CYBERBOSS_WECHAT_CUA_POLL_MS`）；发送阶梯里的固定 sleep 600/1500 → 80/250ms（UIA 写入本来就是同步确认的，这些只是等重绘）；`ensureConversation` 把自己的快照一起返回，发送路径不再多读一次窗口（省一次调用，也避免刚拿到的 token 被自己下一次读作废）。每个 step 现在都带 `ms`，`inbound acknowledged` 日志也带 `latencyMs`/`sendMs` —— 以后不用再猜。
@@ -410,4 +412,4 @@ unminimize-before-send 2311ms {reason:no-activate-restore}，而恢复后的写�
 - **把 Cua daemon 装进隔离会话，读写入都换 Cua（保留 RDP 但换驱动面）。** 最强理由：既拿到 Cua 的读能力，又保留结构性防抢占；命名管道同 SID 问题也可通过让 daemon 跑在隔离会话内绕开。否决原因是它保留了整套重依赖，而用户的目标恰恰是删掉它们 —— 收益（更好的读）可以由"读侧留 WeFlow"以更低成本拿到。
 - **只做提权：把 Cua 的前台路径换成 UIAccess 助手。** 最强理由：官方文档把 UIAccess 描述为前台升级的正规做法。否决原因是**实测它不需要** —— `delivery_mode:"foreground"` 用 SendInput 直接生效；而且助手在本机历史上因未签名而根本无法启动，为一个非必需的组件引入"能向提权进程注入输入"的边界不划算。
 - **只保留官方 iLink 通道，彻底放弃个人号自动化。** 最强理由：零 GUI 依赖、零抢焦点、迁移成本最低，而且这次的经验表明个人号自动化每换一层实现都要重学一遍客户端脾气。否决原因是官方通道**只能回复**（主动发起、check-in、提醒都做不到），而这是本项目一半的价值；且本轮已经证明写侧可以在没有 RDP 的前提下成立。
-- **用 `set_value` 直接写消息框并找一个"发送"按钮 invoke 掉，完全避开键盘。** 最强理由：纯 UIA 语义路径，理论上不需要前台也不需要 SendInput，是最干净的形态。否决原因是实测消息框是自绘 `Group`（`chat_input_field.qt_scrollarea_viewport`），`set_value` 报告 `✅ Set AXValue` 而值仍是空的；发送按钮同理。微信只接受真的到达窗口的输入。
+- **用 `set_value` 直接写消息框并找一个"发送"按钮 invoke 掉，完全避开键盘。** 最强理由：纯 UIA 语义路径，理论上不需要前台也不需要 SendInput，是最干净的形态。否决原因是实测消息框是自绘 `Group`（`chat_input_field.qt_scrollarea_viewport`），`set_value` 报告 `✅ Set AXValue` 而值仍是空的；发送按钮同理。微信只接受真的到达窗口的输入。**（2026-10-06 补充：`set_value` 这半条复测结果相反——对 role=`Edit` 的 composer 元素调用它，文本**确实**写进去了。最可能的差异是当时选中的是自绘 `Group` 而不是 `Edit`；差异尚未隔离，见 [Cua 的后台投递不可验证](../../proposed/bug-fix/2026-10-06-cua-background-delivery-unverifiable.md)。"发送按钮 invoke 无效"这半条复测一致。否决结论不变：切换会话与点发送仍只有真实输入这一条路。）**
