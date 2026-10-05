@@ -103,6 +103,8 @@ Cua Driver 自身需要：0.31.0 或更新（`cua-driver status`），常驻守�
 2. **驱动层**：cua-driver 对**每一次**后台投递都回 `effect: unverifiable` + `escalation {reason: delivery_failed, target: foreground}`——它自己承认无法验证。官方称"元素·后台（UIA Invoke）"是唯一能自证的档，而这一档对微信整体失效（连登录窗 role=`Button` 的「进入微信」做后台 Invoke 都只回 `unverifiable` 且无反应）。可自证的档不存在，驱动偶尔自己爬上前台档是自洽的；而 0.31.0 的**归还**不可靠（上游 open issue [#2206](https://github.com/trycua/cua/issues/2206)，0.33.1 才修 `drain Windows foreground input before restoring focus`）。
 3. **本项目层**：所以发送主路径选"一次前台换行"不是因为它零成本，而是因为**前台档可测量、后台档不可验证**。真零前台要 UIAccess 助手，被未签名二进制（上游 open issue [#2066](https://github.com/trycua/cua/issues/2066)）挡住。
 
+**三种资源要分开说**（2026-10-06 实测，20ms 采样 `GetCursorPos`）：**真实鼠标指针只在后台档是安全的**——后台 `set_value` 39+12 个采样零位移；一旦走前台档，指针会被搬到固定点且**不还原**（三个不同起点各点一次，三次都落在同一像素）。**焦点和窗口不是**：后台回车 5 轮里有 2 轮出现 ~130ms 的微信激活（归还），不重新停放前台时第 1 轮就抢走不还。所以前台档的代价不只是"几百毫秒的焦点"，还包括**把用户的鼠标指针留在别处**。
+
 完整逐路由表、传输层与坐标系两个坑、50ms 采样数字：`.agents/notes/proposed/bug-fix/2026-10-06-cua-background-delivery-unverifiable.md`。
 
 ### 最终成本模型（2026-10-02 收尾）
