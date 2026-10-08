@@ -2,6 +2,7 @@ const os = require("os");
 const path = require("path");
 
 const { DEFAULT_MAX_PENDING_AGE_MS } = require("./pending-inbound-store");
+const { DEFAULT_UNCERTAIN_MATCH_WINDOW_MS } = require("../integrations/weflow-message-ledger-store");
 
 function readConfig() {
   const argv = process.argv.slice(2);
@@ -127,6 +128,11 @@ function readConfig() {
     wechatDbInboxHistoryLimit: readIntEnv("CYBERBOSS_WECHAT_DB_HISTORY_LIMIT") || 50,
     wechatDbInboxReplayOnStart: readBoolEnv("CYBERBOSS_WECHAT_DB_REPLAY_ON_START"),
     wechatDbInboxReplayLimit: readIntEnv("CYBERBOSS_WECHAT_DB_REPLAY_LIMIT") || 20,
+    // Past this age an outgoing row the echo ledger does not claim is our own
+    // residue, not a same-account manual input (0 disables). Default = the
+    // ledger's own attribution window, so the two cannot drift.
+    selfManualMaxAgeMs: readNonNegativeIntEnv("CYBERBOSS_SELF_MANUAL_MAX_AGE_MS")
+      ?? DEFAULT_UNCERTAIN_MATCH_WINDOW_MS,
     wechatDbInboxCursorFile: path.join(stateDir, "wechat-db-inbox-cursor.json"),
     wechatDbReaderScript: path.resolve(__dirname, "..", "..", "scripts", "wechat-db-inbox-read.py"),
     // WeChat downloads a picture's original only when the conversation is shown,

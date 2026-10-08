@@ -166,7 +166,16 @@ test("an outgoing row the ledger does NOT know is the operator typing (self_manu
     { chats: [snapshot([])], failures: [] },
     {
       chats: [snapshot([
-        message({ id: "manual", direction: "outgoing", text: "我手打的", senderId: "wxid_self" }),
+        // Fresh on purpose: a same-account manual input reaches the poll within
+        // seconds of being typed. An old unclaimed outgoing row is our own
+        // residue instead - see the stale-self-manual tests below.
+        message({
+          id: "manual",
+          direction: "outgoing",
+          text: "我手打的",
+          senderId: "wxid_self",
+          timestamp: Math.floor(Date.now() / 1000) - 5,
+        }),
       ])],
       failures: [],
     },
@@ -185,6 +194,130 @@ test("an outgoing row the ledger does NOT know is the operator typing (self_manu
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0].direction, "outgoing");
   assert.equal(delivered[0].origin, "self_manual");
+});
+
+test("an old unclaimed outgoing row is dropped instead of answered (2026-10-08 replay loop)", async () => {
+  const staleAt = Math.floor(Date.now() / 1000) - 35 * 60;
+  const worker = fakeWorker([
+    { chats: [snapshot([])], failures: [] },
+    {
+      chats: [snapshot([
+        message({ id: "ack-136", direction: "outgoing", text: "处理中", senderId: "wxid_self", timestamp: staleAt }),
+        message({ id: "ack-137", direction: "outgoing", text: "处理中", senderId: "wxid_self", timestamp: staleAt + 1 }),
+      ])],
+      failures: [],
+    },
+  ]);
+  const delivered = [];
+  const source = new WechatDbInboxSource({
+    config: { wechatDbInboxCursorFile: tempCursor() },
+    worker,
+    chats: ["wxid_ubo0cy5xh4px22"],
+    // The ledger's attribution window has passed, which is exactly how these rows
+    // stopped looking like echoes in the incident.
+    ledger: { matches: () => false },
+    onMessage: async (msg) => { delivered.push(msg); return true; },
+    logger: quietLogger(),
+  });
+  await source.pollOnce();
+  await source.pollOnce();
+  assert.equal(delivered.length, 0, "the bot must not answer its own 35-minute-old acks");
+  assert.equal(source.stats.skippedStaleSelfManual, 2);
+
+  // Marked seen, so the next poll does not retry them into a loop.
+  assert.equal((await source.pollOnce()).processed, 0);
+});
+
+test("a fresh unclaimed outgoing row still counts as the operator typing", async () => {
+  const worker = fakeWorker([
+    { chats: [snapshot([])], failures: [] },
+    {
+      chats: [snapshot([
+        message({
+          id: "manual-now",
+          direction: "outgoing",
+          text: "帮我查一下",
+          senderId: "wxid_self",
+          timestamp: Math.floor(Date.now() / 1000) - 10,
+        }),
+      ])],
+      failures: [],
+    },
+  ]);
+  const delivered = [];
+  const source = new WechatDbInboxSource({
+    config: { wechatDbInboxCursorFile: tempCursor() },
+    worker,
+    chats: ["wxid_ubo0cy5xh4px22"],
+    ledger: { matches: () => false },
+    onMessage: async (msg) => { delivered.push(msg); return true; },
+    logger: quietLogger(),
+  });
+  await source.pollOnce();
+  await source.pollOnce();
+  assert.equal(delivered.length, 1);
+  assert.equal(source.stats.skippedStaleSelfManual, 0);
+});
+
+test("an old incoming row is never dropped by the stale-self-manual guard", async () => {
+  const worker = fakeWorker([
+    { chats: [snapshot([])], failures: [] },
+    {
+      chats: [snapshot([
+        message({
+          id: "peer-late",
+          direction: "incoming",
+          text: "在吗",
+          timestamp: Math.floor(Date.now() / 1000) - 6 * 60 * 60,
+        }),
+      ])],
+      failures: [],
+    },
+  ]);
+  const delivered = [];
+  const source = new WechatDbInboxSource({
+    config: { wechatDbInboxCursorFile: tempCursor() },
+    worker,
+    chats: ["wxid_ubo0cy5xh4px22"],
+    ledger: { matches: () => false },
+    onMessage: async (msg) => { delivered.push(msg); return true; },
+    logger: quietLogger(),
+  });
+  await source.pollOnce();
+  await source.pollOnce();
+  assert.equal(delivered.length, 1, "a peer's message is answered however old it is");
+  assert.equal(source.stats.skippedStaleSelfManual, 0);
+});
+
+test("CYBERBOSS_SELF_MANUAL_MAX_AGE_MS=0 disables the stale-self-manual guard", async () => {
+  const worker = fakeWorker([
+    { chats: [snapshot([])], failures: [] },
+    {
+      chats: [snapshot([
+        message({
+          id: "old-ours",
+          direction: "outgoing",
+          text: "处理中",
+          senderId: "wxid_self",
+          timestamp: Math.floor(Date.now() / 1000) - 35 * 60,
+        }),
+      ])],
+      failures: [],
+    },
+  ]);
+  const delivered = [];
+  const source = new WechatDbInboxSource({
+    config: { wechatDbInboxCursorFile: tempCursor() },
+    worker,
+    chats: ["wxid_ubo0cy5xh4px22"],
+    ledger: { matches: () => false },
+    selfManualMaxAgeMs: 0,
+    onMessage: async (msg) => { delivered.push(msg); return true; },
+    logger: quietLogger(),
+  });
+  await source.pollOnce();
+  await source.pollOnce();
+  assert.equal(delivered.length, 1, "0 keeps the old behaviour for rollback");
 });
 
 test("a refused message stays unseen so the next poll retries it", async () => {

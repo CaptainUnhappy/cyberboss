@@ -34,6 +34,22 @@ Status: implemented
 - **全量套件基线**：`node --test "test/**/*.test.js"` 主检出 870 例 / 13 失败；这 13 例在**未改动的 HEAD 快照**（`git worktree add --detach` 出的干净树）上逐一同名复现，全部落在 sticker/claudecode/timeline/adhd-style/watchdog 这些与本次改动无关的文件里。判"改动是否引入回归"时先拿这个基线比，别把这 13 例算到本次修复头上。
 - **为什么两处都改**：这两个检出各自跑过服务（09:25 的启动来自 `cua-portable-v2` 的 wechat-db 栈，16:36 的启动来自本检出的 weflow 栈），谁的 `bin/cyberboss.js` 起来取决于启动方式；修复只落一处等于留下一半的复发面。两处改动内容一致（工作树那份没有 `!` 优先级功能，故少了 `refreshQuietWindowSkip` 一行）。
 
+## 同一个循环的第二个头：游标积压的自发行（同日二次修复）
+
+**第二个头（2026-10-08 17:12 现场复现）**：重启后 db 入站游标落后约 35 分钟，把**我们自己的 8 行发出行**（136–143，全是「处理中」/回复）当新入站投递（日志 `delivered talker=… lagMs=2100000`）。这些行已超过账本 `DEFAULT_UNCERTAIN_MATCH_WINDOW_MS`（15 分钟）的归因窗，于是**不再被认领为回声** → `origin: self_manual` → 机器人把它们当"操作员在账号里手打的字"，回了自己，又刷出 3 条「处理中」（144–146）。
+
+**Decision**：db 入站新增**陈旧自发行闸门**。未认领（`!echo`）的**发出行**，若其自身时间戳比 `selfManualMaxAgeMs`（默认 = 账本归因窗 15 分钟，`CYBERBOSS_SELF_MANUAL_MAX_AGE_MS` 可覆盖，0 关闭）更旧，则**不入站**：标记 seen、计入 `stats.skippedStaleSelfManual`、打一行 `dropped stale self-sent row`。
+
+- 为什么用年龄而不是更聪明的判据：能区分"我们的模型输出"和"用户此刻手打"的唯一可用信号就是时间——两者的形状完全一样，账本又恰好在 15 分钟后不再作证。真正的手打输入在几秒内就被轮询看到，所以年龄判据不会伤到它。
+- 为什么只对**发出行**生效：对方的消息无论多旧都是要答的（有专门用例守着）。
+- 代价：机器人停机超过 15 分钟期间，用户在同一账号里手打的话不会被追答（当作陈旧残留丢掉）。这是有意的取舍，且在 17:14 的第二轮启动里被实测为"零新行"。
+
+**现场处置（第二次）**：停进程 → 退役队列里 7 条残留（进 `completed`）→ 游标已无未消费的自发行（`tmp/skip-db-inbox-backlog.js` 干跑 `wouldSkip: 0`）→ 再次启动，75 秒后队列 0 / deferred 0 / 三个会话最新 localId 不变。
+
+**测试**：`test/wechat-db-inbox.test.js` 新增 4 例（35 分钟前未认领的自发行被丢 + 计入 stats + 标记 seen 不再重试；10 秒前的手打输入照常入站；6 小时前的**对方**消息照常入站；`selfManualMaxAgeMs: 0` 保留旧行为），并把原有 `self_manual` 用例改成"新鲜时间戳"——那条用例本来用 2026-09 的固定时间戳，正是本次要消灭的形状。28/28 全绿。
+
+**已知缺口**：只改了**正在跑的** wechat-db 栈。旧 WeFlow/UIA 栈的自发行归因在 `src/core/app.js:1402`（`origin: "self_manual"`），同一缺陷在那儿仍然存在；那套栈当前没在跑，改它要连带改它 4500 行的入站测试，留作后续（需要时按同一判据加闸门）。
+
 ## Open: 把验证/通知的目标移到"自己"的会话（未落地）
 
 用户当天要求把重启验证/通知改成发到机器人账号自己的会话。真机探测（16:37）证明**写侧和读侧都通**：桥 `/api/send` 用 `contact=Ally, talker=wxid_ty69l7hjiqt012` 投递成功，WeFlow 读取器与 db 读取器都把它读成该 talker 的第 1 行（`isSend=1`、`displayName "Ally"`）。

@@ -23,6 +23,8 @@ const fs = require("node:fs");
 const fsPromises = require("node:fs/promises");
 const path = require("node:path");
 
+const { DEFAULT_UNCERTAIN_MATCH_WINDOW_MS } = require("../weflow-message-ledger-store");
+
 const MAX_SEEN_IDS = 2_000;
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const DEFAULT_HISTORY_LIMIT = 50;
@@ -56,6 +58,10 @@ class WechatDbInboxSource {
     imageUpgradeNoticeMs = 2_500,
     imageUpgradeDeadlineMs = 90_000,
     onImageUpgraded = null,
+    // Past this age an outgoing row the ledger does not claim is our own residue,
+    // not somebody typing. Left undefined so `config.selfManualMaxAgeMs` (the
+    // constructor already receives the whole config) can supply it.
+    selfManualMaxAgeMs,
   } = {}) {
     if (typeof onMessage !== "function") {
       throw new Error("WechatDbInboxSource needs an onMessage callback");
@@ -99,6 +105,14 @@ class WechatDbInboxSource {
     this.running = false;
     this.timer = null;
     this.inFlight = null;
+    // 0 disables the stale-self-manual guard; the default is the window the echo
+    // ledger itself trusts, so the two cannot drift.
+    const configuredSelfManualMaxAge = selfManualMaxAgeMs === undefined
+      ? config.selfManualMaxAgeMs
+      : selfManualMaxAgeMs;
+    this.selfManualMaxAgeMs = configuredSelfManualMaxAge === 0
+      ? 0
+      : toInt(configuredSelfManualMaxAge ?? DEFAULT_UNCERTAIN_MATCH_WINDOW_MS);
     this.stats = {
       polls: 0,
       delivered: 0,
@@ -107,6 +121,9 @@ class WechatDbInboxSource {
       errors: 0,
       lastError: "",
       lastPollAt: "",
+      // Outgoing rows the ledger no longer claims and that are too old to be
+      // somebody typing in the account: dropped instead of answered.
+      skippedStaleSelfManual: 0,
       lastPollMs: 0,
       // Detection lag: how long after WeChat stored a row the inbox noticed it.
       lastLagMs: 0,
@@ -696,6 +713,26 @@ class WechatDbInboxSource {
       if (ownEcho) {
         this.stats.suppressed += 1;
       }
+      // The ledger only attributes an unverified outgoing row inside its own
+      // window. Past that window our own acknowledgement or reply stops looking
+      // like an echo and starts looking like the operator typing, so the bot
+      // answers itself. Measured 2026-10-08: after a stop, rows 136-143 - 35
+      // minutes old, all ours - were delivered that way and produced five fresh
+      // "处理中" rows in the operator's chat.
+      //
+      // A real same-account manual input arrives within seconds, so a row this
+      // old is dropped rather than answered. `selfManualMaxAgeMs: 0` disables it.
+      if (!ownEcho && isStaleSelfManual(message, { maxAgeMs: this.selfManualMaxAgeMs })) {
+        this.stats.skippedStaleSelfManual += 1;
+        this.rememberSeen(message.id);
+        seen.add(message.id);
+        this.logger.log?.(
+          `[cyberboss] wechat-db inbox dropped stale self-sent row talker=${talker} `
+          + `localId=${message.localId} ageMs=${Date.now() - message.timestamp * 1000} `
+          + `text=${JSON.stringify(String(message.text || "").slice(0, 40))}`
+        );
+        continue;
+      }
       const shouldDispatch = !ownEcho && isDeliverable(message, { firstSnapshot, replayIds });
       if (shouldDispatch) {
         if (this.isAwaitingImageUpgrade(message)) {
@@ -943,6 +980,27 @@ function isDeliverable(message, { firstSnapshot, replayIds }) {
   return !firstSnapshot || replayIds.has(message.id);
 }
 
+/**
+ * Is this outgoing row too old to be the operator typing into the same account?
+ *
+ * Only outgoing rows qualify: an incoming row is the peer's message and is
+ * delivered however old it is. An unparseable timestamp is never treated as
+ * stale - dropping a row whose age is unknown is the worse error.
+ */
+function isStaleSelfManual(message, { maxAgeMs = 0, nowMs = Date.now() } = {}) {
+  if (!(maxAgeMs > 0)) {
+    return false;
+  }
+  if (normalizeText(message?.direction) !== "outgoing") {
+    return false;
+  }
+  const storedAtMs = toInt(message?.timestamp) * 1000;
+  if (!storedAtMs) {
+    return false;
+  }
+  return nowMs - storedAtMs > maxAgeMs;
+}
+
 /** The same message, as the freshest read of the database describes it. */
 function findByEnvelopeId(snapshots, id) {
   const wanted = normalizeText(id);
@@ -1069,6 +1127,7 @@ function sleep(ms) {
 module.exports = {
   WechatDbInboxSource,
   buildEnvelope,
+  isStaleSelfManual,
   normalizeSnapshotMessage,
   MAX_SEEN_IDS,
 };
