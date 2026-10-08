@@ -1978,8 +1978,7 @@ test("a retrying startup revoke gates only the primary WeFlow scope until it is 
   assert.equal(appLike.pendingInboundByScope.size, 0);
 });
 
-test("startup revoke reconciliation is bounded while the durable gate remains armed", async () => {
-  let scheduled = 0;
+test("startup revoke reconciliation is bounded while the durable gate remains armed", async () => {  let scheduled = 0;
   const source = {
     running: true,
     pendingEvents: new Map([[
@@ -2002,4 +2001,150 @@ test("startup revoke reconciliation is bounded while the durable gate remains ar
   assert.equal(result.remaining, 1);
   assert.equal(scheduled, 1);
   assert.ok(Date.now() - startedAt < 500);
+});
+
+test("a bang-prefixed inbound jumps ahead of older queued messages", () => {
+  const { filePath } = createStore();
+  const store = new PendingInboundStore({ filePath });
+  const scope = { bindingKey: "binding-1", workspaceRoot: "D:/workspace" };
+
+  store.enqueue({ ...scope, message: fixtureMessage({ messageId: "m1", receivedAt: "2026-08-24T02:00:00.000Z" }) });
+  store.enqueue({ ...scope, message: fixtureMessage({ messageId: "m2", receivedAt: "2026-08-24T02:00:05.000Z" }) });
+  store.enqueue({
+    ...scope,
+    message: fixtureMessage({
+      messageId: "m3",
+      receivedAt: "2026-08-24T02:00:10.000Z",
+      priority: "steer",
+      text: "改一下方向",
+    }),
+  });
+
+  const draft = store.snapshotMap().get("binding-1::D:/workspace");
+  assert.deepEqual(draft.messages.map((message) => message.messageId), ["m3", "m1", "m2"]);
+});
+
+test("preempt outranks steer and ordinary messages keep their original order", () => {
+  const { filePath } = createStore();
+  const store = new PendingInboundStore({ filePath });
+  const scope = { bindingKey: "binding-1", workspaceRoot: "D:/workspace" };
+
+  store.enqueue({ ...scope, message: fixtureMessage({ messageId: "m1", priority: "steer" }) });
+  store.enqueue({ ...scope, message: fixtureMessage({ messageId: "m2" }) });
+  store.enqueue({ ...scope, message: fixtureMessage({ messageId: "m3", priority: "preempt" }) });
+
+  const draft = store.snapshotMap().get("binding-1::D:/workspace");
+  assert.deepEqual(draft.messages.map((message) => message.messageId), ["m3", "m1", "m2"]);
+  assert.equal(store.highestPriority("binding-1::D:/workspace"), "preempt");
+});
+
+test("an ordinary scope asks for the collection window and a priority scope does not", () => {
+  const { filePath } = createStore();
+  const store = new PendingInboundStore({ filePath });
+  const scope = { bindingKey: "binding-1", workspaceRoot: "D:/workspace" };
+
+  store.enqueue({ ...scope, message: fixtureMessage({ messageId: "m1" }) });
+  assert.equal(store.shouldSkipQuietWindow("binding-1::D:/workspace"), false);
+
+  store.enqueue({ ...scope, message: fixtureMessage({ messageId: "m2", priority: "steer" }) });
+  assert.equal(store.shouldSkipQuietWindow("binding-1::D:/workspace"), true);
+
+  // Once the priority message is dispatched the scope returns to ordinary timing.
+  store.commitDispatch("binding-1::D:/workspace", ["m2"]);
+  assert.equal(store.shouldSkipQuietWindow("binding-1::D:/workspace"), false);
+  assert.equal(store.highestPriority("binding-1::D:/workspace"), "normal");
+});
+
+test("priority survives a restart and is recomputed from the surviving messages", () => {
+  const { filePath } = createStore();
+  const scope = { bindingKey: "binding-1", workspaceRoot: "D:/workspace" };
+  new PendingInboundStore({ filePath }).enqueue({
+    ...scope,
+    message: fixtureMessage({ messageId: "m1", priority: "preempt" }),
+  });
+
+  const reopened = new PendingInboundStore({ filePath });
+  const draft = reopened.snapshotMap().get("binding-1::D:/workspace");
+  assert.equal(draft.messages[0].priority, "preempt");
+  assert.equal(draft.skipQuietWindow, true);
+
+  // A version-6 file has no `priority` at all; it must read as ordinary traffic
+  // rather than inheriting a stale "skip the window" flag.
+  const legacy = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  legacy.version = 6;
+  for (const queuedScope of legacy.scopes) {
+    for (const message of queuedScope.messages) {
+      delete message.priority;
+    }
+  }
+  fs.writeFileSync(filePath, JSON.stringify(legacy), "utf8");
+  const upgraded = new PendingInboundStore({ filePath });
+  const upgradedDraft = upgraded.snapshotMap().get("binding-1::D:/workspace");
+  assert.equal(upgradedDraft.messages[0].priority, "normal");
+  assert.equal(upgradedDraft.skipQuietWindow, false);
+});
+
+test("the startup sweep retires stale pending inbounds instead of replaying them", () => {
+  const { filePath } = createStore();
+  const scopeKey = "binding-1::D:/workspace";
+  const scope = { bindingKey: "binding-1", workspaceRoot: "D:/workspace" };
+  const nowMs = Date.parse("2026-08-24T03:00:00.000Z");
+  const openStore = () => new PendingInboundStore({ filePath, maxPendingAgeMs: 60_000, now: () => nowMs });
+
+  const stale = openStore().enqueue({
+    ...scope,
+    message: fixtureMessage({ messageId: "weflow:stale", receivedAt: "2026-08-24T02:00:00.000Z" }),
+  });
+  openStore().enqueue({
+    ...scope,
+    message: fixtureMessage({ messageId: "weflow:fresh", receivedAt: "2026-08-24T02:59:30.000Z" }),
+  });
+
+  const store = openStore();
+  const retired = store.pruneStaleMessages();
+  assert.deepEqual(retired.ids, [stale.message.pendingId]);
+  assert.equal(store.lastPrunedStale.count, 1);
+  assert.equal(store.isCompleted(scopeKey, stale.message.pendingId), true);
+  assert.deepEqual(
+    store.snapshotMap().get(scopeKey).messages.map((message) => message.pendingId),
+    ["weflow:fresh"]
+  );
+
+  // Retirement is dedup, not deletion: the same source message can never be
+  // acknowledged or dispatched a second time.
+  const readded = openStore().enqueue({
+    ...scope,
+    message: fixtureMessage({ messageId: "weflow:stale", receivedAt: "2026-08-24T02:00:00.000Z" }),
+  });
+  assert.equal(readded.added, true);
+  assert.equal(store.isCompleted(scopeKey, readded.message.pendingId), true);
+
+  // A message with an unknown age is never retired (dropping unclassifiable work
+  // is the worse error). The re-added stale message is retired again by the next
+  // sweep, so its queued copy cannot outlive the dedup record either.
+  openStore().enqueue({
+    ...scope,
+    message: fixtureMessage({ messageId: "weflow:undated", receivedAt: "" }),
+  });
+  const secondSweep = openStore().pruneStaleMessages();
+  assert.deepEqual(secondSweep.ids, [readded.message.pendingId]);
+  assert.deepEqual(
+    openStore().snapshotMap().get(scopeKey).messages.map((message) => message.pendingId).sort(),
+    ["weflow:fresh", "weflow:undated"]
+  );
+});
+
+test("a zero max age disables the startup sweep", () => {
+  const { filePath } = createStore();
+  const scopeKey = "binding-1::D:/workspace";
+  const nowMs = Date.parse("2026-08-24T03:00:00.000Z");
+  const store = new PendingInboundStore({ filePath, maxPendingAgeMs: 0, now: () => nowMs });
+  store.enqueue({
+    bindingKey: "binding-1",
+    workspaceRoot: "D:/workspace",
+    message: fixtureMessage({ messageId: "weflow:old", receivedAt: "2020-01-01T00:00:00.000Z" }),
+  });
+
+  assert.deepEqual(store.pruneStaleMessages(), { count: 0, ids: [] });
+  assert.equal(store.snapshotMap().get(scopeKey).messages.length, 1);
 });

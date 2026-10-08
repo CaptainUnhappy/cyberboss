@@ -322,6 +322,14 @@ function buildTerminalHelpText() {
 
 function buildWeixinHelpText() {
   const lines = ["💡 Available commands:"];
+  // Prefixes, not commands: they ride on ordinary text and are stripped before the
+  // model reads it, so they have no handler for the coverage test to find. Kept
+  // here because /help is the only place a WeChat user can discover them.
+  lines.push("");
+  lines.push("⚡️ 【Turn priority】");
+  lines.push("  ! <text> — jump the queue and be read the moment the running turn ends");
+  lines.push("  !! <text> — cancel the running turn and switch to this now");
+  lines.push("  \\! <text> — send a message that literally starts with \"!\"");
   for (const group of COMMAND_GROUPS) {
     const activeActions = group.actions.filter((action) => action.status === "active" && action.weixin.length);
     if (!activeActions.length) {

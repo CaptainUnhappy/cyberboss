@@ -1,6 +1,11 @@
 const fs = require("fs");
 const path = require("path");
 const {
+  applyInboundPriority,
+  buildPriorityAnnotation,
+  normalizePriority,
+} = require("./inbound-priority");
+const {
   STICKER_DESC_GUIDANCE,
   STICKER_TAG_GUIDANCE,
 } = require("../services/sticker-service");
@@ -19,11 +24,17 @@ let adhdOutputStyleCache = null;
 
 function buildInboundDraft(normalized, { attachments = [], attachmentFailures = [] } = {}) {
   const originalText = normalizeText(normalized?.text);
+  // `!` / `!!` are routing markers, not content: the model sees the words, the
+  // queue sees the priority. `originalText` keeps the exact input so idempotency
+  // fingerprints and audit still describe what the user actually typed. See
+  // .agents/notes/proposed/feature/2026-10-07-bang-prefix-turn-steering.md
+  const { priority, text } = applyInboundPriority(originalText);
   return {
     ...normalized,
     sourceMessageIds: normalizeSourceMessageIds(normalized?.sourceMessageIds),
+    priority,
     originalText,
-    text: originalText,
+    text,
     quotedContexts: normalizeQuotedContexts(normalized?.quotedContexts),
     attachments: Array.isArray(attachments) ? attachments : [],
     attachmentFailures: Array.isArray(attachmentFailures) ? attachmentFailures : [],
@@ -63,10 +74,23 @@ function buildMergedInboundPrepared({
   };
 }
 
-function assembleRuntimeTurnText({ prepared, config = {}, visionContext = {}, memoryContext = {} }) {
+function assembleRuntimeTurnText({
+  prepared,
+  config = {},
+  visionContext = {},
+  memoryContext = {},
+  interrupted = false,
+} = {}) {
   const lines = [];
   const localTime = formatWechatLocalTime(prepared?.receivedAt);
-  const originalText = normalizeText(prepared?.originalText ?? prepared?.text);
+  // The priority marker is routing metadata, not content, so the model reads the
+  // cleaned `text`. Every other path keeps using `originalText`, which is also what
+  // the section heuristics below look at (a `!` prefix must not change whether this
+  // is a merged forward, an ADHD style request, or a plain text prompt).
+  const priorityAnnotation = buildPriorityAnnotation(prepared?.priority, { interrupted });
+  const originalText = priorityAnnotation
+    ? normalizeText(prepared?.text)
+    : normalizeText(prepared?.originalText ?? prepared?.text);
   const quotedContexts = normalizeQuotedContexts(prepared?.quotedContexts);
   const attachments = Array.isArray(prepared?.attachments) ? prepared.attachments : [];
   const attachmentFailures = Array.isArray(prepared?.attachmentFailures) ? prepared.attachmentFailures : [];
@@ -186,6 +210,12 @@ function assembleRuntimeTurnText({ prepared, config = {}, visionContext = {}, me
 
   if (originalText) {
     pushSectionBreak(lines);
+    // A `!` inbound is the user's answer to "what should I be doing right now".
+    // The marker is already stripped by the draft, so the model would otherwise
+    // read an ordinary sentence and file it behind the work in progress.
+    if (priorityAnnotation) {
+      lines.push(priorityAnnotation);
+    }
     lines.push(originalText);
   }
 
@@ -342,6 +372,7 @@ function clonePreparedInboundMessage(prepared) {
     sourceMessageIds: normalizeSourceMessageIds(prepared.sourceMessageIds),
     contextToken: prepared.contextToken,
     provider: prepared.provider,
+    priority: normalizePriority(prepared.priority),
     originalText: prepared.originalText,
     text: prepared.text,
     quotedContexts: normalizeQuotedContexts(prepared.quotedContexts),

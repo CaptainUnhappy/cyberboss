@@ -60,6 +60,12 @@ const { SystemMessageDispatcher } = require("./system-message-dispatcher");
 const { TimelineScreenshotQueueStore } = require("./timeline-screenshot-queue-store");
 const { TurnGateStore } = require("./turn-gate-store");
 const { PendingInboundStore } = require("./pending-inbound-store");
+const {
+  PRIORITY_PREEMPT,
+  PRIORITY_STEER,
+  normalizePriority,
+  priorityRank,
+} = require("./inbound-priority");
 const { materializeGeneratedImageArtifact } = require("./generated-image-artifact");
 const { PipelineActivityStore } = require("./pipeline-activity-store");
 const { ReplyObligationStore } = require("./reply-obligation-store");
@@ -170,13 +176,29 @@ class CyberbossApp {
     this.pendingInboundStore = new PendingInboundStore({
       filePath: config.pendingInboundQueueFile || path.join(config.stateDir, "pending-inbound.json"),
       quietWindowMs: config.pendingInboundQuietWindowMs,
+      maxPendingAgeMs: config.pendingInboundMaxAgeMs,
     });
+    // Retire stale queue entries before the in-memory snapshot is taken: whatever
+    // is left here is what startup replays, and a stale ack must not be replayed
+    // (see `pruneStaleMessages` - it is the 2026-10-08 replay-loop fix).
+    const retiredStaleInbound = this.pendingInboundStore.pruneStaleMessages();
+    if (retiredStaleInbound.count) {
+      console.log(
+        `[cyberboss] pending inbound: retired ${retiredStaleInbound.count} stale message(s) `
+        + `older than ${Math.round((config.pendingInboundMaxAgeMs || 0) / 60_000)}m `
+        + `ids=${retiredStaleInbound.ids.join(",")}`
+      );
+    }
     this.pendingInboundByScope = this.pendingInboundStore.snapshotMap();
     this.pendingInboundFlushScopeKeys = new Set();
     this.pendingInboundFlushTimers = new Map();
     this.pendingInboundPostDispatchCommits = new Map();
     this.pendingSharedContentInboundByScope = this.pendingInboundStore.snapshotSharedMap();
     this.turnBoundaryScopeKeys = new Set();
+    // Source ids of `!!` inbounds whose cancel actually went out. The turn text
+    // reads this so it can say "the user interrupted you" only when that is true;
+    // a `!!` that arrived with nothing running was never an interruption.
+    this.preemptedInboundIds = new Set();
     this.systemMessageDispatcher = null;
     this.wechatCliInboxSource = null;
     this.weflowInboxSource = null;
@@ -2190,6 +2212,7 @@ class CyberbossApp {
         config: this.config,
         visionContext,
         memoryContext,
+        interrupted: typeof this.isPreemptedInbound === "function" && this.isPreemptedInbound(prepared),
       }),
       attachments: Array.isArray(visionContext.runtimeAttachments) ? visionContext.runtimeAttachments : [],
       visionContext,
@@ -2347,9 +2370,16 @@ class CyberbossApp {
       } else if (typeof this.acknowledgeWeFlowUiaInbound === "function") {
         await this.acknowledgeWeFlowUiaInbound(prepared);
       }
+      // The turn gate is what holds ordinary messages back, and a `!` / `!!` must
+      // not jump that gate either (the in-flight runtime call cannot take a second
+      // prompt). What the prefix changes is what happens the moment the gate
+      // opens: preempt asks for the turn to be cancelled, and the release path
+      // flushes this scope as soon as the terminal event lands.
+      if (typeof this.preemptRunningTurnForPriorityInbound === "function") {
+        await this.preemptRunningTurnForPriorityInbound({ bindingKey, workspaceRoot, prepared, buffered });
+      }
       return false;
-    }
-    const acknowledgement = typeof this.acknowledgeWeFlowUiaInbound === "function"
+    }    const acknowledgement = typeof this.acknowledgeWeFlowUiaInbound === "function"
       ? this.acknowledgeWeFlowUiaInbound(prepared)
       : Promise.resolve(false);
     const dispatch = this.dispatchPreparedTurn({ bindingKey, workspaceRoot, prepared });
@@ -2357,8 +2387,109 @@ class CyberbossApp {
     return dispatch;
   }
 
-  restorePendingInboundFlushTimers() {
-    for (const scopeKey of this.pendingInboundByScope.keys()) {
+  /**
+   * Act on a `!!` inbound that arrived while a turn was running.
+   *
+   * The only cross-process lever the host has over a running turn is cancellation.
+   * The ACP surface implements it as a `session/cancel` notification that ends that
+   * one session's turn; the sdk surface has no cancel at all and tears down the
+   * whole workspace runtime, which would abandon every other chat in that
+   * workspace, so `!!` is deliberately not wired there.
+   *
+   * When the runtime cannot preempt, the message keeps its place in the queue but
+   * is demoted to `steer`: it still jumps the collection window and the queue, and
+   * promising "your turn was cancelled" would be a lie.
+   */
+  async preemptRunningTurnForPriorityInbound({ bindingKey, workspaceRoot, prepared } = {}) {
+    if (normalizePriority(prepared?.priority) !== PRIORITY_PREEMPT) {
+      return false;
+    }
+    // Called from every blocked-scope path, so it stays a no-op wherever the
+    // runtime surface or the capability probe is not wired up.
+    if (typeof this.runtimeSupportsTurnPreemption !== "function"
+      || typeof this.runtimeAdapter?.getSessionStore !== "function"
+      || typeof this.runtimeAdapter?.cancelTurn !== "function") {
+      return false;
+    }
+    if (!this.runtimeSupportsTurnPreemption()) {
+      this.demotePriorityInboundToSteer({ bindingKey, workspaceRoot, prepared });
+      return false;
+    }
+    const sessionStore = this.runtimeAdapter?.getSessionStore?.();
+    const threadId = sessionStore?.getThreadIdForWorkspace?.(bindingKey, workspaceRoot) || "";
+    const threadState = threadId ? this.threadStateStore?.getThreadState?.(threadId) : null;
+    const turnId = normalizeText(threadState?.turnId);
+    if (!threadId || !turnId || !["running", "waiting_approval"].includes(normalizeText(threadState?.status))) {
+      // Nothing is running: the buffered message will be flushed as the next turn.
+      return false;
+    }
+    await this.runtimeAdapter.cancelTurn({ threadId, turnId, workspaceRoot }).catch(() => {});
+    const preemptedIds = this.preemptedInboundIds
+      || (this.preemptedInboundIds = new Set());
+    for (const id of (Array.isArray(prepared?.sourceMessageIds) ? prepared.sourceMessageIds : [])) {
+      const normalizedId = normalizeText(id);
+      if (normalizedId) {
+        preemptedIds.add(normalizedId);
+      }
+    }
+    const pendingId = resolvePendingInboundId(prepared);
+    if (pendingId) {
+      preemptedIds.add(pendingId);
+    }
+    console.log(
+      `[cyberboss] preempt requested by inbound prefix thread=${threadId} turn=${turnId}`
+    );
+    return true;
+  }
+
+  /** Did this inbound actually cut a running turn short? */
+  isPreemptedInbound(prepared) {
+    const ids = this.preemptedInboundIds;
+    if (!ids?.size) {
+      return false;
+    }
+    const candidates = [
+      resolvePendingInboundId(prepared),
+      ...(Array.isArray(prepared?.sourceMessageIds) ? prepared.sourceMessageIds : []),
+      ...(Array.isArray(prepared?.sourceMessageIds) ? [] : [prepared?.sourceMessageIds]),
+    ];
+    return candidates.some((id) => {
+      const normalizedId = normalizeText(id);
+      return Boolean(normalizedId) && ids.has(normalizedId);
+    });
+  }
+
+  runtimeSupportsTurnPreemption() {
+    const describe = this.runtimeAdapter?.describe?.();
+    const name = normalizeText(
+      typeof describe === "string" ? describe : (describe?.runtime || describe?.name)
+    ).toLowerCase();
+    return name === "dsh-acp";
+  }
+
+  /** Rewrite a queued `!!` into `!` in place, so the queue and the store agree. */
+  demotePriorityInboundToSteer({ bindingKey, workspaceRoot, prepared } = {}) {
+    const scopeKey = buildScopeKey(bindingKey, workspaceRoot);
+    if (!scopeKey) {
+      return false;
+    }
+    const draft = this.pendingInboundByScope.get(scopeKey) || null;
+    const pendingId = resolvePendingInboundId(prepared);
+    const target = draft?.messages?.find((message) => resolvePendingInboundId(message) === pendingId) || null;
+    if (!target) {
+      return false;
+    }
+    target.priority = PRIORITY_STEER;
+    this.pendingInboundByScope.set(scopeKey, {
+      ...draft,
+      messages: draft.messages.map((message) => (resolvePendingInboundId(message) === pendingId
+        ? { ...message, priority: PRIORITY_STEER }
+        : message)),
+    });
+    return true;
+  }
+
+  restorePendingInboundFlushTimers() {    for (const scopeKey of this.pendingInboundByScope.keys()) {
       this.schedulePendingInboundFlush(scopeKey);
     }
   }
@@ -2451,7 +2582,7 @@ class CyberbossApp {
       if (typeof this.schedulePendingInboundFlush === "function") {
         this.schedulePendingInboundFlush(scopeKey);
       }
-      if (result.added && prepared.suppressAcknowledgement !== true) {
+      if (result.added && prepared.suppressAcknowledgement !== true && !isPriorityPendingInbound(result.message)) {
         void this.channelAdapter.sendTyping({
           userId: prepared.senderId,
           status: 1,
@@ -2710,7 +2841,13 @@ class CyberbossApp {
           continue;
         }
         const quietUntilMs = Date.parse(normalizeText(activeDraft.quietUntil));
-        if (Number.isFinite(quietUntilMs) && quietUntilMs > Date.now()) {
+        // A `!` / `!!` inbound asked to be handled now, so the collection window
+        // must not hold this batch back. The flag lives on the scope and clears
+        // when the scope drains, which keeps ordinary messages on the old timing.
+        const skipQuietWindow = activeDraft.skipQuietWindow === true
+          || (typeof this.pendingInboundStore?.shouldSkipQuietWindow === "function"
+            && this.pendingInboundStore.shouldSkipQuietWindow(scopeKey));
+        if (!skipQuietWindow && Number.isFinite(quietUntilMs) && quietUntilMs > Date.now()) {
           if (typeof this.schedulePendingInboundFlush === "function") {
             this.schedulePendingInboundFlush(scopeKey);
           }
@@ -5038,6 +5175,17 @@ function shouldAcknowledgeInbound(prepared) {
     );
 }
 
+/**
+ * Is this a queued inbound that asked for priority (`!` or `!!`)?
+ *
+ * Priority messages skip the "bot is typing" pings: the user just pressed send and
+ * is watching the chat, so a typing indicator adds an outbound round-trip through
+ * the serial UIA bridge and tells them nothing.
+ */
+function isPriorityPendingInbound(message) {
+  return priorityRank(message?.priority) > 0;
+}
+
 function resolvePendingInboundId(message) {
   return normalizeText(message?.pendingId) || normalizeText(message?.messageId);
 }
@@ -5299,6 +5447,13 @@ function resolveRawInboundMessageTimeMs(message) {
 }
 
 function comparePendingInboundMessages(left, right) {
+  // Same rule as the queue: a `!` / `!!` inbound outranks older ordinary ones, so
+  // the in-memory draft order matches what the store persists.
+  const rankDifference = priorityRank(right?.priority) - priorityRank(left?.priority);
+  if (rankDifference) {
+    return rankDifference;
+  }
+
   const leftTime = Date.parse(String(left?.receivedAt || "")) || 0;
   const rightTime = Date.parse(String(right?.receivedAt || "")) || 0;
   if (leftTime !== rightTime) {

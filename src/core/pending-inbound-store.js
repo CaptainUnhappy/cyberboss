@@ -2,11 +2,22 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 
-const STORE_VERSION = 6;
+const {
+  PRIORITY_NORMAL,
+  normalizePriority,
+  priorityRank,
+} = require("./inbound-priority");
+
+const STORE_VERSION = 7;
 const DEFAULT_MAX_MESSAGES = 2_000;
 const DEFAULT_COMPLETED_RETENTION_MS = 24 * 60 * 60 * 1_000;
 const DEFAULT_MAX_COMPLETED = 4_000;
 const DEFAULT_QUIET_WINDOW_MS = 15_000;
+// How long an acknowledged-but-undelivered inbound may stay queued before the
+// startup sweep retires it. Many multiples of `DISPATCH_RETRY_MAX_MS` (15 min):
+// a message that has not been dispatched in six hours is abandoned work, not
+// work in flight, and replaying it on every boot is worse than dropping it.
+const DEFAULT_MAX_PENDING_AGE_MS = 6 * 60 * 60 * 1_000;
 const DISPATCH_RETRY_BASE_MS = 15_000;
 const DISPATCH_RETRY_MAX_MS = 15 * 60_000;
 const ACKNOWLEDGEMENT_STATUSES = new Set(["", "sending", "sent", "failed"]);
@@ -18,6 +29,7 @@ class PendingInboundStore {
     completedRetentionMs = DEFAULT_COMPLETED_RETENTION_MS,
     maxCompleted = DEFAULT_MAX_COMPLETED,
     quietWindowMs = DEFAULT_QUIET_WINDOW_MS,
+    maxPendingAgeMs = DEFAULT_MAX_PENDING_AGE_MS,
     now = () => Date.now(),
   } = {}) {
     if (typeof filePath !== "string" || !filePath.trim()) {
@@ -28,6 +40,9 @@ class PendingInboundStore {
     this.completedRetentionMs = normalizePositiveInteger(completedRetentionMs, DEFAULT_COMPLETED_RETENTION_MS);
     this.maxCompleted = normalizePositiveInteger(maxCompleted, DEFAULT_MAX_COMPLETED);
     this.quietWindowMs = normalizeWindowMs(quietWindowMs, DEFAULT_QUIET_WINDOW_MS);
+    // 0 disables the startup sweep; anything else is the maximum age.
+    this.maxPendingAgeMs = normalizeWindowMs(maxPendingAgeMs, DEFAULT_MAX_PENDING_AGE_MS);
+    this.lastPrunedStale = { count: 0, ids: [] };
     this.now = typeof now === "function" ? now : () => Date.now();
     this.state = emptyState();
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
@@ -100,6 +115,84 @@ class PendingInboundStore {
     return new Map(this.state.sharedScopes.map((scope) => [scope.scopeKey, cloneScope(scope)]));
   }
 
+  /**
+   * Retire queued inbounds that are past any chance of a useful dispatch.
+   *
+   * Every startup replays whatever this queue holds. A message that was
+   * acknowledged but never delivered - the UIA bridge refuses to type while the
+   * desktop is busy, so this is the normal outcome of the operator sitting at the
+   * machine - stays queued forever, and each restart re-acknowledges it and
+   * re-sends the same old reply. Measured 2026-10-08: six entries from 10-05/10-06
+   * were replayed on every boot, which the operator saw as a message loop.
+   *
+   * Retired messages are recorded in `completed`, so the dedup guarantee is
+   * preserved: the same source message can never be acknowledged or dispatched
+   * twice, no matter how the queue is later rebuilt from cursors.
+   *
+   * Explicit rather than folded into `load()`: dropping rows on read would
+   * surprise every caller (and every restart-survival test that deliberately uses
+   * old fixtures), and pruning is policy about abandoned work, not part of parsing
+   * the file. The TTL is far beyond the dispatch retry horizon, so nothing that
+   * could still be delivered is lost.
+   *
+   * A message with an unparseable `receivedAt` is never retired - its age is
+   * unknown, and silently dropping unclassifiable work is the worse error.
+   */
+  pruneStaleMessages() {
+    this.load();
+    if (!(this.maxPendingAgeMs > 0)) {
+      return { count: 0, ids: [] };
+    }
+    const nowMs = this.currentTimeMs();
+    const cutoffMs = nowMs - this.maxPendingAgeMs;
+    const retired = [];
+    const surviving = [];
+    let changed = false;
+    for (const scope of this.state.scopes) {
+      const kept = [];
+      for (const message of scope.messages) {
+        const receivedAtMs = Date.parse(normalizeIsoTime(message.receivedAt));
+        if (Number.isFinite(receivedAtMs) && receivedAtMs < cutoffMs) {
+          retired.push({ scopeKey: scope.scopeKey, pendingId: message.pendingId });
+          continue;
+        }
+        kept.push(message);
+      }
+      if (kept.length === scope.messages.length) {
+        surviving.push(scope);
+        continue;
+      }
+      changed = true;
+      if (!kept.length) {
+        continue;
+      }
+      scope.messages = kept;
+      scope.acknowledgementStatus = normalizeAcknowledgementStatus(scope.acknowledgementStatus, kept);
+      refreshQuietWindowSkip(scope);
+      surviving.push(scope);
+    }
+    if (!retired.length) {
+      return { count: 0, ids: [] };
+    }
+    const completedAt = new Date(nowMs).toISOString();
+    for (const item of retired) {
+      const existing = this.state.completed.find((entry) => (
+        entry.scopeKey === item.scopeKey && entry.pendingId === item.pendingId
+      ));
+      if (existing) {
+        existing.completedAt = completedAt;
+      } else {
+        this.state.completed.push({ scopeKey: item.scopeKey, pendingId: item.pendingId, completedAt });
+      }
+    }
+    if (changed) {
+      this.state.scopes = surviving;
+    }
+    this.save();
+    this.lastPrunedStale = { count: retired.length, ids: retired.map((item) => item.pendingId) };
+    return this.lastPrunedStale;
+  }
+
   getScope(scopeKey) {
     this.load();
     const normalizedScopeKey = normalizeText(scopeKey);
@@ -136,6 +229,10 @@ class PendingInboundStore {
         lastDispatchError: "",
         lastActivityAt: "",
         quietUntil: "",
+        // Set once a `!` / `!!` inbound is waiting here. A priority message asked
+        // to be handled now, so the collection window must not hold the batch
+        // back; the flag clears when the scope drains.
+        skipQuietWindow: false,
         generation: 0,
         acknowledgementStatus: "",
         acknowledgementAt: "",
@@ -158,6 +255,9 @@ class PendingInboundStore {
     }
     scope.messages.push(normalizedMessage);
     scope.messages.sort(compareMessages);
+    if (priorityRank(normalizedMessage.priority) > 0) {
+      scope.skipQuietWindow = true;
+    }
     applyQuietWindow(scope, {
       activityAtMs: resolveActivityAtMs(normalizedMessage.receivedAt, nowMs),
       quietWindowMs: this.quietWindowMs,
@@ -461,6 +561,7 @@ class PendingInboundStore {
         : resolveActivityAtMs(receivedAt, nowMs),
       quietWindowMs: this.quietWindowMs,
     });
+    refreshQuietWindowSkip(scope);
     this.save();
     return { found: true, removedPendingIds, draft: cloneScope(scope) };
   }
@@ -558,6 +659,7 @@ class PendingInboundStore {
     scope.dispatchAttemptCount = 0;
     scope.nextDispatchAt = "";
     scope.lastDispatchError = "";
+    refreshQuietWindowSkip(scope);
     this.save();
     return cloneScope(scope);
   }
@@ -606,6 +708,41 @@ class PendingInboundStore {
     return scope?.messages.find((item) => item.pendingId === normalizedPendingId) || null;
   }
 
+  /**
+   * Does this scope hold something that asked to be handled now?
+   *
+   * True while a `!` / `!!` inbound is waiting, which is what lets the flush path
+   * skip the collection window without disturbing the window of ordinary traffic.
+   */
+  shouldSkipQuietWindow(scopeKey) {
+    const normalizedScopeKey = normalizeText(scopeKey);
+    if (!normalizedScopeKey) {
+      return false;
+    }
+    const scope = this.state.scopes.find((item) => item.scopeKey === normalizedScopeKey);
+    if (!scope) {
+      return false;
+    }
+    return scope.skipQuietWindow === true
+      || scope.messages.some((message) => priorityRank(message.priority) > 0);
+  }
+
+  /** Highest priority waiting in this scope, as a priority name. */
+  highestPriority(scopeKey) {
+    const normalizedScopeKey = normalizeText(scopeKey);
+    if (!normalizedScopeKey) {
+      return PRIORITY_NORMAL;
+    }
+    const scope = this.state.scopes.find((item) => item.scopeKey === normalizedScopeKey);
+    if (!scope) {
+      return PRIORITY_NORMAL;
+    }
+    return scope.messages.reduce(
+      (highest, message) => (priorityRank(message.priority) > priorityRank(highest) ? message.priority : highest),
+      PRIORITY_NORMAL,
+    );
+  }
+
   recoverCorruptFile() {
     const backupPath = `${this.filePath}.corrupt-${this.currentTimeMs()}-${process.pid}-${crypto.randomBytes(3).toString("hex")}`;
     try { fs.renameSync(this.filePath, backupPath); } catch {}
@@ -648,6 +785,10 @@ function normalizeScope(raw) {
     lastDispatchError: stringValue(raw.lastDispatchError).slice(0, 500),
     lastActivityAt: normalizeIsoTime(raw.lastActivityAt),
     quietUntil: normalizeIsoTime(raw.quietUntil),
+    // Recomputed from the surviving messages rather than trusted from the file:
+    // a version-6 queue has no such field, and a stale `true` would let the next
+    // ordinary message jump the collection window it never asked to skip.
+    skipQuietWindow: messages.some((message) => priorityRank(message.priority) > 0),
     generation: normalizeNonNegativeInteger(raw.generation),
     acknowledgementStatus: normalizeAcknowledgementStatus(raw.acknowledgementStatus, messages),
     acknowledgementAt: normalizeIsoTime(raw.acknowledgementAt),
@@ -664,8 +805,23 @@ function normalizeAcknowledgementStatus(value, messages) {
   return acknowledged?.acknowledgementStatus || "";
 }
 
-function applyQuietWindow(scope, { activityAtMs, quietWindowMs }) {
-  const previousActivityAtMs = Date.parse(normalizeIsoTime(scope.lastActivityAt));
+/**
+ * Re-derive the scope's "skip the collection window" flag from its messages.
+ *
+ * Called after any mutation that consumes messages. Without it the flag would
+ * outlive the `!` that set it and let the next ordinary message jump the window
+ * it never asked to skip.
+ */
+function refreshQuietWindowSkip(scope) {
+  if (!scope) {
+    return false;
+  }
+  scope.skipQuietWindow = (Array.isArray(scope.messages) ? scope.messages : [])
+    .some((message) => priorityRank(message.priority) > 0);
+  return scope.skipQuietWindow;
+}
+
+function applyQuietWindow(scope, { activityAtMs, quietWindowMs }) {  const previousActivityAtMs = Date.parse(normalizeIsoTime(scope.lastActivityAt));
   const effectiveActivityAtMs = Math.max(
     Number.isFinite(previousActivityAtMs) ? previousActivityAtMs : 0,
     normalizeTimeMs(activityAtMs)
@@ -758,6 +914,10 @@ function normalizeMessage(raw, { scopeKey = "", nowMs = Date.now() } = {}) {
     // The queue rebuilds every inbound through this list, so a field missing here
     // is a field the runtime never sees - regardless of who set it upstream.
     sessionScope: normalizeText(raw.sessionScope),
+    // `!` (steer) / `!!` (preempt) inbound priority, `normal` for everything else.
+    // Same rebuild rule as above: dropping it here silently disables `!` after a
+    // restart, which reads to the user as "the prefix stopped working".
+    priority: normalizePriority(raw.priority),
     deliveryPolicy: normalizeText(raw.deliveryPolicy),
     originalText,
     text,
@@ -826,6 +986,13 @@ function compareScopes(left, right) {
 }
 
 function compareMessages(left, right) {
+  // Priority first: a `!` typed now must not sit behind messages queued before it.
+  // Everything else keeps the existing oldest-first order, so ordinary chats still
+  // behave exactly as before.
+  const rankDifference = priorityRank(right?.priority) - priorityRank(left?.priority);
+  if (rankDifference) {
+    return rankDifference;
+  }
   const timeDifference = Date.parse(left.receivedAt) - Date.parse(right.receivedAt);
   return timeDifference || left.pendingId.localeCompare(right.pendingId);
 }
@@ -956,6 +1123,7 @@ function atomicWriteJson(filePath, value) {
 module.exports = {
   DEFAULT_COMPLETED_RETENTION_MS,
   DEFAULT_MAX_MESSAGES,
+  DEFAULT_MAX_PENDING_AGE_MS,
   DEFAULT_QUIET_WINDOW_MS,
   PendingInboundStore,
 };

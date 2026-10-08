@@ -1,0 +1,64 @@
+# Agent Note: 卡住的待处理入站每次启动被重放（2026-10-08 消息循环）
+
+Status: implemented
+
+## Problem
+
+**现象**：2026-10-08 16:36 服务重启后，用户的微信里出现"消息循环"：同一条 `[test] 服务已重启完成，这是一条验证消息 …`、`处理中`、`REPAIR_OK_… 收到，服务正常` 被反复重发，用户手动关掉微信止损。
+
+**真值**：`~/.cyberboss/pending-inbound.json` 里躺着 **6 条 2026-10-05/10-06 的条目** —— 两轮维修验证（`[test]` 触发 + `处理中` + `REPAIR_OK` 回复），全部 acknowledged 但从未 dispatch 成功，于是永远停在 pending；**每次启动都会重放它们**，把旧回执与旧回复重新发一遍。
+
+**为什么从未 dispatch 成功**：UIA 桥在桌面前台被占用时拒绝打字（`desktop input is active or unavailable: idle=0s, required=300s`），而操作者就坐在机器前 —— 这是常见状态，不是故障。`recordDispatchFailure` 用 15s 基数、上限 15min 的指数退避重试，但**没有任何放弃条件**，条目因此无限期留在队列里。
+
+**放大因素**：`[test]` 回合会自动回三条时间戳（见 [首条入站立即回执](../feature/2026-09-29-inbound-ack-first-message-only.md) 与 [回执收集窗](2026-09-29-inbound-ack-collection-window.md)），一次验证就产生 6 行进出；这些行又是"同号人工输入"（`direction=outgoing`、`origin: self_manual`），外观上正是"自己跟自己说话"。
+
+**结论**：这不是传输层重复投递，而是**队列没有"过期"这个概念**。
+
+## Decision
+
+`PendingInboundStore` 新增启动清扫 `pruneStaleMessages()`：把 `receivedAt` 早于 `maxPendingAgeMs` 的待处理条目**退役进 `completed`**，而不是继续留在队列里。默认 `DEFAULT_MAX_PENDING_AGE_MS` = 6 小时；传 0 关闭清扫。
+
+- **为什么退役进 `completed` 而不是删掉**：`completed` 是"这条源消息已被处理"的唯一权威 —— `isCompletedPendingInbound` 在回执与派发之前都查它（`src/core/app.js:1564`、`:2310`），所以退役同时给出**永久去重**：同一条源消息不会被 ack 或 dispatch 第二次，队列无论怎么从游标重建都回不来。
+- **为什么是显式方法而不是塞进 `load()`**：读文件不该有静默丢行的副作用（69 处"重启后仍在"的测试用刻意很旧的 fixture，语义会被整体改写），而且清扫是关于"放弃哪些活"的策略，不是解析文件的一部分。调用点在 `CyberbossApp` 构造时、取内存快照之前（`src/core/app.js:176-190`），命中时打印 `pending inbound: retired N stale message(s) older than 360m ids=…`。
+- **配置**：`CYBERBOSS_PENDING_INBOUND_MAX_AGE_MS`（默认值从 store 导入，避免两处漂移），见 `src/core/config.js:44`。
+- **边界**：`receivedAt` 解析不出来的条目一律保留 —— 年龄未知时，静默丢掉不可分类的活是更坏的错误。
+- **TTL 取值**：6h 是 dispatch 重试上限（15min）的 24 倍，正常在飞、只是被前台占用挡住的活不会被清扫；而跨天重放的旧条目会被清掉。
+
+## Verification
+
+- **真机清理（事发当天）**：`node tmp/drop-stale-pending-inbound.js --apply` 用同一套 store API 退役了那 6 条，`pending` 6 → 0，备份 `~/.cyberboss/pending-inbound.json.bak-stale-loop-2026-10-08T08-41-02-093Z`。
+- **同一事故的第二处积压**：`deferred-system-replies.json` 里还压着 **8 条 16:38–16:39 生成的回复**（循环期间产出，含一条重新生成的 `REPAIR_OK_20261005T…`）；它们会在下次启动时一次性发进用户会话。已备份并清空（`.bak-loop-2026-10-08T08-46-36-037Z`）。清理它们是止损的一部分，但它们**不是**队列重放的产物，而是重放触发的模型输出 —— 队列修复本身不会阻止"启动时补发一批陈旧回复"。
+- **现场处置**：停掉机器人进程，并禁用 `Cyberboss Heartbeat Watchdog`（否则它会在修好之前把进程再拉起来重放旧队列）。恢复服务前必须把这两件事复原。
+- **测试**：`node --test test/pending-inbound-store.test.js` 主检出 43/43、`cua-portable-v2` 工作树 40/40 全绿；新增 2 例覆盖"老化条目被退役 + 退役后不可复活 + 年龄未知的保留"与"`maxPendingAgeMs: 0` 关闭清扫"。
+- **端到端回归**：`npm run e2e:stale-replay`（= `test/pending-inbound-stale-replay-e2e.test.js`，两处检出同一份，4 例全绿）不走 store 单测，而是走真实链路：真实 `readConfig()` → 真实 `new CyberbossApp(config)`（启动清扫就在构造里）→ 真实 `handlePreparedMessage` 去重闸门。断言四件事：① 用真机复原的 6 条事故条目（含 `[test]` 触发 / `处理中` / `REPAIR_OK` 标记回复）重启后队列为空、6 个 id 全部进 `completed`；② 把这 6 条**同源消息**再喂进真实入站入口，派发次数为 0（这就是"不再重放"的端到端判据）；③ 同期一条未见过的新消息仍能到达派发（清扫没把闸门焊死）；④ 第二次重启 `lastPrunedStale.count === 0`，且 `CYBERBOSS_PENDING_INBOUND_MAX_AGE_MS=0` 时旧行为保留、默认值等于 6h。启动日志在测试里直接可见：`pending inbound: retired 6 stale message(s) older than 360m ids=…`。
+- **全量套件基线**：`node --test "test/**/*.test.js"` 主检出 870 例 / 13 失败；这 13 例在**未改动的 HEAD 快照**（`git worktree add --detach` 出的干净树）上逐一同名复现，全部落在 sticker/claudecode/timeline/adhd-style/watchdog 这些与本次改动无关的文件里。判"改动是否引入回归"时先拿这个基线比，别把这 13 例算到本次修复头上。
+- **为什么两处都改**：这两个检出各自跑过服务（09:25 的启动来自 `cua-portable-v2` 的 wechat-db 栈，16:36 的启动来自本检出的 weflow 栈），谁的 `bin/cyberboss.js` 起来取决于启动方式；修复只落一处等于留下一半的复发面。两处改动内容一致（工作树那份没有 `!` 优先级功能，故少了 `refreshQuietWindowSkip` 一行）。
+
+## Open: 把验证/通知的目标移到"自己"的会话（未落地）
+
+用户当天要求把重启验证/通知改成发到机器人账号自己的会话。真机探测（16:37）证明**写侧和读侧都通**：桥 `/api/send` 用 `contact=Ally, talker=wxid_ty69l7hjiqt012` 投递成功，WeFlow 读取器与 db 读取器都把它读成该 talker 的第 1 行（`isSend=1`、`displayName "Ally"`）。
+
+**但这条路被一个未证明的前提挡住**：自聊里的行 `senderId == talker == 账号自己`，而 `self_manual` 机制依赖"账本不认领的发出行 = 人工输入"。机器人在自聊里的**回复**具有同样的形状；一旦账本归因失败，回复就会被当成新的人工输入 → 自己回自己，也就是今天这个循环的放大版。改目标之前必须先拿到"自聊里账本能认领自己的发出行"的证据。
+
+另外，`CYBERBOSS_WECHAT_DB_INBOX_CHATS` 目前不含自聊（`wxid_ubo0cy5xh4px22,filehelper,wxid_s3178hwvzsl922`），所以那条探针行从未被入站；改成自聊目标必须同时把它加进入站名单 —— 也就是把上面的风险正式带进来。
+
+## Alternatives considered
+
+- **只在 `load()` 里顺手丢掉过期条目**：代码最少，但把"读"变成"写 + 丢数据"，所有重启存活测试会以"消息消失"的方式失败，调用方也再无法解释一条消息为什么不见了。否决。
+- **给每条消息加重试上限（attempt cap）**：判据比年龄"精确"，但 `dispatchAttemptCount` 挂在 **scope** 上、不是每条消息上；要么改落盘格式（per-message 计数 + 迁移），要么用 scope 计数器误伤刚进来的新消息。改格式的代价大于收益，年龄判据只需要一个时间戳。
+- **保留重放、只把重放变安静（重放时不再发回执）**：能止住"处理中"刷屏，但旧回复仍会重发，而且工作永远不会被放弃 —— 队列里永远躺着 10-05 的条目。治标。
+- **不动队列，改桥的 idle 门槛（`required=300s` 调小）**：那会动到"不抢用户前台"这条核心保护（见 [UIA 发送串行化](2026-09-29-uia-send-serialization.md)），为一个队列缺陷去放松发送纪律，方向反了。
+- **不修，靠"记得手动清"**：今天就是靠手动清的，而清理脚本本身还要先读完 store 才知道该清什么；把同一个判断写进代码是一次性的。
+
+## Consequences
+
+- 收益：卡住的入站不再无限期重放；因为退役进 `completed`，同一条源消息不会被"清掉又重放"。
+- 收益：默认 TTL 远大于重试上限，正常在飞的活不会被清扫；发生清扫时有日志说明退役了哪些 id。
+- 代价：一条确实想处理、但前台连续 6 小时没空闲的消息最终会被**静默放弃**（不会有回复），只能靠日志回溯 —— 这是有意的取舍（无限重放比放弃更糟），但它确实丢活。
+- 代价：清扫是显式调用；将来若有新 caller 自己构造 store 而忘了调用它，就仍然带着今天的缺陷（默认参数已带 6h，但得有人调）。
+- 代价：`completed` 因退役而增长，受 `maxCompleted` 与 24h 保留约束，不会无限增长。
+
+## 相关
+
+- [异常时唤醒固定维修工会话](../process/2026-09-18-watchdog-repair-session-handoff.md) —— 这套 `[test]` 验证的出处，也是这次被重放的 6 条消息的来源。
+- [weflow.exe 路径挡住服务重启](2026-10-08-weflow-exe-path-blocks-service-restart.md) —— 事发前那次重启的修复，重启正是触发重放的时机。

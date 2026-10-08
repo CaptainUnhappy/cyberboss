@@ -1,6 +1,8 @@
 const os = require("os");
 const path = require("path");
 
+const { DEFAULT_MAX_PENDING_AGE_MS } = require("./pending-inbound-store");
+
 function readConfig() {
   const argv = process.argv.slice(2);
   const mode = argv[0] || "";
@@ -42,6 +44,11 @@ function readConfig() {
     systemMessageQueueFile: path.join(stateDir, "system-message-queue.json"),
     pendingInboundQueueFile: path.join(stateDir, "pending-inbound.json"),
     pendingInboundQuietWindowMs: readNonNegativeIntEnv("CYBERBOSS_PENDING_INBOUND_QUIET_WINDOW_MS") ?? 15_000,
+    // Startup sweep: acknowledged-but-undelivered inbounds older than this are
+    // retired into the dedup list instead of replayed on every boot (0 disables).
+    // Default imported from the store so the two cannot drift.
+    pendingInboundMaxAgeMs: readNonNegativeIntEnv("CYBERBOSS_PENDING_INBOUND_MAX_AGE_MS")
+      ?? DEFAULT_MAX_PENDING_AGE_MS,
     pipelineActivityFile: path.join(stateDir, "cyberboss-pipeline-activity.json"),
     deferredSystemReplyQueueFile: path.join(stateDir, "deferred-system-replies.json"),
     checkinConfigFile: path.join(stateDir, "checkin-config.json"),
