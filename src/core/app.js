@@ -3,6 +3,7 @@ const path = require("path");
 const crypto = require("crypto");
 const fs = require("fs");
 const { createWeixinChannelAdapter } = require("../adapters/channel/weixin");
+const { probeChannels, summarizeChannels } = require("./doctor-probes");
 const { DEFAULT_MIN_WEIXIN_CHUNK, MAX_MIN_WEIXIN_CHUNK } = require("../adapters/channel/weixin/config-store");
 const { persistIncomingWeixinAttachments } = require("../adapters/channel/weixin/media-receive");
 const { createCodexRuntimeAdapter } = require("../adapters/runtime/codex");
@@ -38,6 +39,8 @@ const {
   buildMergedInboundPrepared,
   clonePreparedInboundMessage,
   isSharedContentOnlyPreparedMessage,
+  resolveLocalInboxIdentity,
+  resolveReplyProvider,
   shouldBatchImageOnlyInbound,
   takeImageOnlyBatchMessages,
 } = require("./inbound-turn");
@@ -202,6 +205,9 @@ class CyberbossApp {
     this.systemMessageDispatcher = null;
     this.wechatCliInboxSource = null;
     this.weflowInboxSource = null;
+    this.wechatCuaInboxSource = null;
+    this.wechatDbInboxSource = null;
+    this.wechatDbWorker = null;
     this.weflowCanaryInboxSource = null;
     this.voiceTranscriptionService = new VoiceTranscriptionService({ config });
     this.streamDelivery = new StreamDelivery({
@@ -278,14 +284,30 @@ class CyberbossApp {
     });
   }
 
-  printDoctor() {
+  /**
+   * Static configuration snapshot + read-only channel readiness.
+   *
+   * The snapshot answers "where is this pointing"; the probe answers "which
+   * channel can actually deliver right now". Both are printed because a
+   * mismatch between them is the interesting case (correct config, dead
+   * reader). Returns true when every enabled channel is ready.
+   */
+  async printDoctor() {
+    const channels = await probeChannels(this.config);
+    const summary = summarizeChannels(channels);
     console.log(JSON.stringify({
       stateDir: this.config.stateDir,
       channel: this.channelAdapter.describe(),
+      channels,
+      channelsSummary: summary,
       runtime: this.runtimeAdapter.describe(),
       timeline: this.timelineIntegration.describe(),
       threads: this.threadStateStore.snapshot(),
     }, null, 2));
+    if (!summary.ok) {
+      console.error(`[cyberboss] doctor: channel(s) not ready: ${summary.notReady.join(", ")}`);
+    }
+    return summary.ok;
   }
 
   async login() {
@@ -349,6 +371,8 @@ class CyberbossApp {
       console.warn(`[cyberboss] voice transcription warmup failed: ${formatErrorMessage(error)}`);
     });
     await this.ensureWeFlowCanaryInboxStarted();
+    await this.ensureWechatDbInboxStarted();
+    await this.ensureWeChatCuaInboxStarted();
     if (this.config.startWithRestartNotification) {
       void this.sendRestartNotification().catch((error) => {
         console.warn(`[cyberboss] restart notification failed: ${formatErrorMessage(error)}`);
@@ -362,6 +386,11 @@ class CyberbossApp {
       await this.closeWechatCliInbox();
       await this.closeWeFlowInbox();
       await this.closeWeFlowCanaryInbox();
+      // The CUA inbox polls a timer and the db inbox owns a Python child: both
+      // outlive a graceful stop unless they are closed here. The db one matters
+      // most - an orphaned reader keeps a decrypted snapshot on disk.
+      await this.closeWeChatCuaInbox();
+      await this.closeWechatDbInbox();
       await this.closeVoiceTranscription();
       await this.closeLocationServer();
       await this.runtimeAdapter.close();
@@ -422,6 +451,8 @@ class CyberbossApp {
       await this.closeWechatCliInbox();
       await this.closeWeFlowInbox();
       await this.closeWeFlowCanaryInbox();
+      await this.closeWeChatCuaInbox();
+      await this.closeWechatDbInbox();
       await this.closeVoiceTranscription();
       await this.closeLocationServer();
       await this.runtimeAdapter.close();
@@ -490,6 +521,271 @@ class CyberbossApp {
       `[cyberboss] WeFlow inbox enabled chat=${this.config.weflowInboxChat} baseUrl=${this.config.weflowBaseUrl}`
     );
     return this.weflowInboxSource;
+  }
+
+  /**
+   * The RDP-free inbound source: poll the WeChat chat list through Cua and feed
+   * observed messages into the SAME handler the WeFlow source uses, so the turn
+   * pipeline, the ledger classification, the canary and the pending-inbound store
+   * are all reused rather than reimplemented.
+   *
+   * Opt-in, and it must be: on this path a "message" is a changed conversation
+   * row, our own sends are separated only by the echo ledger, and a deep read
+   * costs a foreground click.
+   */
+  /**
+   * The database inbound source: read the account's own SQLCipher files.
+   *
+   * It supersedes the CUA *reader* when it is on - same conversations, but with
+   * the sender's wxid, the full body and a real direction, and without a
+   * foreground click - while the CUA *writer* still sends the replies. Running
+   * both readers at once would deliver every message twice under two different
+   * ids, so `ensureWeChatCuaInboxStarted` refuses to start the CUA one when this
+   * is enabled.
+   */
+  async ensureWechatDbInboxStarted() {
+    if (!this.config.wechatDbInboxEnabled || this.wechatDbInboxSource) {
+      return this.wechatDbInboxSource;
+    }
+    if (!this.config.wechatDbKey) {
+      console.error(
+        "[cyberboss] wechat-db inbox is enabled but CYBERBOSS_WECHAT_DB_KEY is empty; "
+        + "the database cannot be decrypted. See docs/wechat-db-inbox.md."
+      );
+      return null;
+    }
+    if (!this.config.wechatDbInboxChats.length) {
+      console.error(
+        "[cyberboss] wechat-db inbox is enabled but no chat is configured "
+        + "(CYBERBOSS_WECHAT_DB_INBOX_CHATS or CYBERBOSS_WEFLOW_INBOX_CHAT); not reading anyone."
+      );
+      return null;
+    }
+    const { WechatDbWorker } = require("../integrations/wechat-db/worker");
+    const { WechatDbInboxSource } = require("../integrations/wechat-db/inbox");
+    const { sharedLedger } = require("../integrations/wechat-cua/outbound");
+    this.wechatDbWorker = new WechatDbWorker({
+      pythonCommand: this.config.wechatDbPythonCommand,
+      scriptPath: this.config.wechatDbReaderScript,
+      env: {
+        CYBERBOSS_WECHAT_DB_KEY: this.config.wechatDbKey,
+        CYBERBOSS_WECHAT_DB_DIR: this.config.wechatDbDataDir,
+        CYBERBOSS_WECHAT_DB_WXID: this.config.wechatDbWxid,
+        CYBERBOSS_WECHAT_DB_ACCOUNT_DIR: this.config.wechatDbAccountDir,
+        CYBERBOSS_WECHAT_DB_SELF_WXID: this.config.wechatDbSelfWxid,
+        CYBERBOSS_WECHAT_DB_CACHE_DIR: this.config.wechatDbCacheDir,
+        CYBERBOSS_STATE_DIR: this.config.stateDir,
+      },
+    });
+    this.wechatDbInboxSource = new WechatDbInboxSource({
+      config: this.config,
+      worker: this.wechatDbWorker,
+      chats: this.config.wechatDbInboxChats,
+      // The same echo ledger the CUA writer records into: it is how an outgoing
+      // row we sent is told apart from the operator typing in the same account.
+      ledger: sharedLedger,
+      pollIntervalMs: this.config.wechatDbInboxPollMs,
+      historyLimit: this.config.wechatDbInboxHistoryLimit,
+      replayOnStart: this.config.wechatDbInboxReplayOnStart,
+      replayLimit: this.config.wechatDbInboxReplayLimit,
+      // WeChat downloads a picture's original only when its conversation is
+      // rendered, so a preview has to be paid for with one foreground click -
+      // only when a preview is actually what arrived, and only once per chat
+      // per cooldown.
+      imageUpgrade: this.config.wechatDbImageUpgrade && this.config.wechatCuaEnabled
+        ? (peer) => this.openChatForImageUpgrade(peer)
+        : null,
+      imageUpgradeWaitMs: this.config.wechatDbImageUpgradeWaitMs,
+      // A picture handed over as a preview: the inbox keeps watching for the
+      // original and tells us here if it lands while the turn has not started.
+      // Delivery itself does not wait for it - that wait would delay the
+      // acknowledgement.
+      onImageUpgraded: (message, info) => this.handleWechatDbImageUpgraded(message, info),
+      onMessage: (message, snapshot) => this.handleWeFlowInboxMessage(message, snapshot),
+    });
+    await this.wechatDbInboxSource.start();
+    return this.wechatDbInboxSource;
+  }
+
+  /**
+   * Open one conversation so WeChat downloads the picture it only previewed.
+   *
+   * Returns false when no writer is available, so the source skips the upgrade
+   * instead of waiting for something that will not happen.
+   */
+  openChatForImageUpgrade(peer) {
+    const label = normalizeCommandArgument(peer);
+    if (!label) {
+      return false;
+    }
+    const { CuaSession, findWeChatWindow, ensureConversation } = require("../integrations/wechat-cua/client");
+    const session = new CuaSession(`cyberboss-image-${process.pid}`);
+    const window = findWeChatWindow(session);
+    try {
+      ensureConversation(session, window, label);
+    } catch (error) {
+      // A minimized client refuses the click (measured 2026-10-03: "window 0xf09a6
+      // is minimized, so a foreground click would be posted off-screen"). Restore it
+      // the same way the send path does - SW_SHOWNOACTIVATE, which leaves the
+      // foreground alone - and try once more.
+      if (!/minimized/i.test(String(error?.message || ""))) {
+        throw error;
+      }
+      const restored = session.restoreMinimized(window.pid);
+      if (!restored?.ok) {
+        throw error;
+      }
+      ensureConversation(session, window, label);
+    }
+    console.log(`[cyberboss] wechat-db image upgrade opened chat=${label}`);
+    return true;
+  }
+
+  /**
+   * A picture that was handed over as a preview now has a better copy.
+   *
+   * The inbox delivers a preview the moment it sees it, because delivery is what
+   * sends the acknowledgement ("处理中") - and the operator's rule is that the
+   * acknowledgement may not wait while the formal reply may. What it does
+   * afterwards is tell us here, so the turn that has NOT started yet can run with
+   * the original instead of the 157x210 preview.
+   *
+   * Two hard rules:
+   *
+   *   * it must never produce a second turn (that is a second answer to one
+   *     message) - so the only thing this touches is the message already queued;
+   *   * it must be quiet when the turn has already started - there is nothing to
+   *     swap, and the preview plus its text note is what the model saw.
+   */
+  async handleWechatDbImageUpgraded(message, info = {}) {
+    const attachments = Array.isArray(message?.attachments) ? message.attachments : [];
+    if (!attachments.length) {
+      return { updated: false, reason: "no attachment to swap" };
+    }
+    // Find the queued copy of THIS message. Looking it up by pending id instead of
+    // by chat id is deliberate: the draft may be keyed by a chat id this layer
+    // would have to guess, and a wrong guess would either miss the swap or touch
+    // another conversation.
+    const pendingId = normalizeText(message?.pendingId) || normalizeText(message?.messageId)
+      || normalizeText(message?.id);
+    let scopeKey = "";
+    let draft = null;
+    for (const [key, candidate] of this.pendingSharedContentInboundByScope?.entries?.() || []) {
+      if ((candidate?.messages || []).some((item) => resolvePendingInboundId(item) === pendingId)) {
+        scopeKey = key;
+        draft = candidate;
+        break;
+      }
+    }
+    if (!draft) {
+      // The quiet window is over and the turn is running (or the draft was
+      // dropped): nothing to swap into, and starting something now would be a
+      // second answer to one message.
+      console.log(
+        `[cyberboss] image upgrade arrived too late to swap chat=${normalizeText(info?.peer) || "(unknown)"} `
+        + `size=${normalizeText(info?.size) || "unknown"} waitedMs=${Number(info?.waitedMs) || 0}`
+      );
+      return { updated: false, reason: "turn already started" };
+    }
+    const persisted = await persistIncomingWeixinAttachments({
+      attachments,
+      stateDir: this.config.stateDir,
+      cdnBaseUrl: this.config.weixinCdnBaseUrl,
+      messageId: pendingId,
+      receivedAt: normalizeText(message?.receivedAt),
+    });
+    if (!persisted.saved.length) {
+      console.warn(
+        `[cyberboss] image upgrade could not persist the original chat=${normalizeText(info?.peer)} `
+        + `reason=${persisted.failed.map((item) => item.reason).join("; ") || "unknown"}`
+      );
+      return { updated: false, reason: "persist failed" };
+    }
+    const queued = (draft.messages || []).find((item) => resolvePendingInboundId(item) === pendingId);
+    const replacement = {
+      ...queued,
+      attachments: persisted.saved,
+      attachmentFailures: [],
+      // The note the reader wrote ("微信只下载了缩略图 …") stops being true the
+      // moment the original is in hand.
+      text: stripThumbnailNotice(queued.text),
+      originalText: stripThumbnailNotice(queued.originalText),
+    };
+    const stored = typeof this.pendingInboundStore?.replaceSharedContentMessage === "function"
+      ? this.pendingInboundStore.replaceSharedContentMessage({
+        bindingKey: draft.bindingKey,
+        workspaceRoot: draft.workspaceRoot,
+        chatId: draft.chatId,
+        message: replacement,
+      })
+      : null;
+    if (stored && stored.updated === false) {
+      return { updated: false, reason: "store no longer holds the message" };
+    }
+    this.pendingSharedContentInboundByScope.set(scopeKey, {
+      ...draft,
+      messages: (draft.messages || []).map((item) => (
+        resolvePendingInboundId(item) === pendingId ? replacement : item
+      )),
+    });
+    console.log(
+      `[cyberboss] image upgrade swapped into the pending turn chat=${normalizeText(info?.peer) || "(unknown)"} `
+      + `size=${normalizeText(info?.size) || "unknown"} file=${persisted.saved[0]?.path || ""}`
+    );
+    return { updated: true };
+  }
+
+  async closeWechatDbInbox() {
+    const source = this.wechatDbInboxSource;
+    const worker = this.wechatDbWorker;
+    this.wechatDbInboxSource = null;
+    this.wechatDbWorker = null;
+    if (source) {
+      await source.stop();
+    }
+    if (worker) {
+      await worker.stop().catch(() => {});
+    }
+    return source;
+  }
+
+  async ensureWeChatCuaInboxStarted() {
+    if (!this.config.wechatCuaInboxEnabled || this.wechatCuaInboxSource) {
+      return this.wechatCuaInboxSource;
+    }
+    if (this.config.wechatDbInboxEnabled) {
+      // Two readers over the same conversations would deliver every message
+      // twice under different ids, and both would be answered.
+      console.log(
+        "[cyberboss] cua inbox skipped: the wechat-db inbox reads the same conversations with more detail"
+      );
+      return null;
+    }
+    const { WeChatCuaInboxSource, sharedLedger } = (() => {
+      const inboxModule = require("../integrations/wechat-cua/inbox");
+      const outboundModule = require("../integrations/wechat-cua/outbound");
+      return { ...inboxModule, sharedLedger: outboundModule.sharedLedger };
+    })();
+    this.wechatCuaInboxSource = new WeChatCuaInboxSource({
+      config: this.config,
+      // Same ledger the outbound sender writes to: that is what stops the loop
+      // from answering its own replies.
+      ledger: sharedLedger,
+      deepRead: this.config.wechatCuaInboxDeepRead,
+      pollMs: this.config.wechatCuaInboxPollMs,
+      onMessage: (message, snapshot) => this.handleWeFlowInboxMessage(message, snapshot),
+    });
+    await this.wechatCuaInboxSource.start();
+    return this.wechatCuaInboxSource;
+  }
+
+  async closeWeChatCuaInbox() {
+    const source = this.wechatCuaInboxSource;
+    this.wechatCuaInboxSource = null;
+    if (source) {
+      source.stop();
+    }
+    return source;
   }
 
   async recoverPendingInboundAtStartup() {
@@ -601,6 +897,7 @@ class CyberbossApp {
   async closeWeFlowInbox() {
     const source = this.weflowInboxSource;
     this.weflowInboxSource = null;
+    this.wechatCuaInboxSource = null;
     if (source) {
       await source.stop();
     }
@@ -959,6 +1256,14 @@ class CyberbossApp {
   }
 
   async resolveWeFlowReplySource() {
+    // On the RDP-free path there is no bridge to ask: the CUA driver IS the
+    // outbound. Asking the bridge here made every inbound turn die at
+    // `waiting for a single reply route: fetch failed` once WeFlow and the bridge
+    // were shut down (measured 2026-10-01) - the reply route still depended on
+    // exactly the components this work removed.
+    if (this.config.wechatCuaEnabled) {
+      return "azzy";
+    }
     return resolveWeFlowSendSource(this.config);
   }
 
@@ -1097,7 +1402,32 @@ class CyberbossApp {
       effectiveMessage = { ...message, origin: "self_manual" };
     }
     this.markPipelineUserInbound?.(message?.receivedAt);
-    const target = this.resolveWeFlowInboxReplyTarget();
+    // Which channel answers an inbound personal-account message.
+    //
+    // `resolveWeFlowInboxReplyTarget()` predates the CUA path and always returns
+    // `provider: "weixin"` (the official iLink channel), because it resolves a
+    // *context token*. On this machine exactly one token exists, so it is picked
+    // "correctly" and the reply is routed to iLink even though the message came
+    // from the desktop client on this very session (measured 2026-10-01: a real
+    // turn ended in the official path's deferred queue, user=o9cq…@im.wechat).
+    //
+    // So when the RDP-free path is enabled, the reply goes back through Cua to the
+    // conversation the message came from - the chat's label is the only address a
+    // UIA writer has, and the snapshot carries it.
+    //
+    // The target carries the CHAT'S DISPLAY NAME as its `userId`, not an empty
+    // string. It is tempting to treat `userId` as "the wxid we do not have" and
+    // leave it blank - but it is also the message's `senderId`, and the pending
+    // inbound store requires one, so an empty value turns a real message into
+    // "invalid pending inbound message" while the user is never answered at all
+    // (measured 2026-10-01, the first live inbound on this path). On a UIA-read
+    // path the display name is both the identity and the reply address, which is
+    // what the CUA writer resolves through CYBERBOSS_CUA_CHAT_BY_TALKER.
+    const cuaChatUsername = normalizeCommandArgument(snapshot.chatUsername);
+    const cuaTarget = this.config.wechatCuaEnabled && cuaChatUsername
+      ? { userId: cuaChatUsername, contextToken: "", provider: "wechat-cua" }
+      : null;
+    const target = cuaTarget || this.resolveWeFlowInboxReplyTarget();
     if (!target) {
       return false;
     }
@@ -1166,13 +1496,27 @@ class CyberbossApp {
     // route; it rides chatId ("weflow:<talker>"), which every prepared-message hop
     // already carries. It deliberately does not reuse the canary's replyWeflow*
     // fields - stripModelCanaryPreparedFields removes those from ordinary turns.
+    //
+    // `wechat-cua` is the RDP-free driver (see src/integrations/wechat-cua): it
+    // drives the desktop client on this session instead of a bridge living in an
+    // isolated one. Opt-in, because it costs a foreground click whenever the
+    // conversation is not already open.
+    const localProvider = sendSource === "azzy"
+      ? (this.config.wechatCuaEnabled ? "wechat-cua" : "weflow-uia")
+      : "weixin";
+    const identity = resolveLocalInboxIdentity({
+      provider: localProvider,
+      chatUsername,
+      replyUserId: target.userId,
+      messageId: enrichedMessage.id,
+    });
     const normalized = {
-      provider: sendSource === "azzy" ? "weflow-uia" : "weixin",
+      provider: identity.provider,
       accountId: this.activeAccountId,
       workspaceId: this.config.workspaceId,
-      senderId: target.userId,
-      chatId: `weflow:${chatUsername}`,
-      messageId: `weflow:${enrichedMessage.id}`,
+      senderId: identity.senderId,
+      chatId: identity.chatId,
+      messageId: identity.messageId,
       sourceMessageIds: normalizeSourceMessageIds(enrichedMessage.sourceMessageIds),
       contextToken: target.contextToken,
       sessionScope: isTestSessionRequest(enrichedMessage.text) ? TEST_SESSION_KEY : "",
@@ -1472,7 +1816,7 @@ class CyberbossApp {
     if (!this.deferredReplyRetrySchedulerInstance) {
       this.deferredReplyRetrySchedulerInstance = new DeferredReplyRetryScheduler({
         store: this.deferredSystemReplyQueue,
-        format: formatDeferredSystemReplyBatch,
+        format: formatDeferredRepliesForRetry,
         log: (message) => console.warn(`[cyberboss] ${message}`),
         onGiveUp: (entry) => console.warn(`[cyberboss] deferred reply gave up id=${entry.id} error=${entry.lastError}`),
         send: ({ senderId, text, entries }) => this.deliverDeferredReplyBatch({ senderId, text, entries }),
@@ -1496,8 +1840,15 @@ class CyberbossApp {
       text,
       contextToken: route.contextToken || knownTokens[senderId] || "",
     };
-    if (route.provider === "weflow-uia") {
-      payload.provider = "weflow-uia";
+    // Route the retry back over the channel the reply came from. Only `weflow-uia`
+    // used to be copied here, so a deferred CUA reply was re-sent with no provider at
+    // all, fell through to the official iLink branch and was addressed with a WeChat
+    // DISPLAY NAME: `sendMessage ret=-3 errmsg=invalid arguments` (measured
+    // 2026-10-02, the fourth experiment). Deferring worked; the retry went out of the
+    // wrong door. This is the same migration miss as the reply route, the inbound ack,
+    // the deferral gate and the leftover prefix - the fifth.
+    if (isDesktopProvider(route.provider)) {
+      payload.provider = route.provider;
     }
     if (route.weflowContact) {
       payload.weflowContact = route.weflowContact;
@@ -1524,7 +1875,7 @@ class CyberbossApp {
       accountId: normalized.accountId,
       senderId: normalized.senderId,
     });
-    this.streamDelivery.setDeferredReplyPrefix(bindingKey, formatDeferredSystemReplyBatch(pendingReplies));
+    this.streamDelivery.setDeferredReplyPrefix(bindingKey, formatDeferredRepliesForRetry(pendingReplies));
     console.warn(
       `[cyberboss] queued deferred reply prefix sender=${normalized.senderId} count=${pendingReplies.length}`
     );
@@ -1569,6 +1920,16 @@ class CyberbossApp {
     if (isSharedContentOnlyPreparedMessage(prepared)) {
       if (typeof this.enqueuePendingSharedContentInbound === "function") {
         this.enqueuePendingSharedContentInbound({ bindingKey, workspaceRoot, prepared });
+        // Acknowledge on ARRIVAL, not at promotion.
+        //
+        // A picture with no text waits the whole 15s quiet window for a prompt
+        // before it is dispatched, and the acknowledgement used to be sent at that
+        // dispatch: measured 2026-10-03, an image-only message logged
+        // `inbound acknowledged … latencyMs=16966`, and the operator read those
+        // 17 seconds as "the bot ignored my picture". The window is still right
+        // for the TURN (text may follow the picture); it is wrong for the ack,
+        // whose only job is to say "I have it".
+        await this.acknowledgeSharedContentOnArrival({ bindingKey, workspaceRoot, prepared });
         return;
       }
     }
@@ -1595,7 +1956,45 @@ class CyberbossApp {
     );
   }
 
-  enqueuePendingSharedContentInbound({ bindingKey, workspaceRoot, prepared }) {
+  /**
+   * One "处理中" for a burst of shared content, sent the moment it arrives.
+   *
+   * The normal inbox path acks through `acknowledgeBufferedInboundOnce`, but that
+   * goes through the pending-inbound store's per-scope claim, and shared content
+   * lives in its own store section (`sharedScopes`) which that claim does not
+   * look at - so the shared path simply never acked until promotion. This keeps
+   * the same one-ack-per-burst rule with the same activity bookkeeping, and marks
+   * the draft so promotion does not ack a second time.
+   */
+  async acknowledgeSharedContentOnArrival({ bindingKey, workspaceRoot, prepared }) {
+    if (typeof shouldAcknowledgeInbound === "function" && !shouldAcknowledgeInbound(prepared)) {
+      return false;
+    }
+    const scopeKey = buildSharedContentScopeKey(bindingKey, workspaceRoot, prepared?.chatId);
+    if (!scopeKey) {
+      return false;
+    }
+    if (!(this.inboundAckActivityAtMs instanceof Map)) {
+      this.inboundAckActivityAtMs = new Map();
+    }
+    const quietWindowMs = resolvePendingInboundQuietWindowMs(this);
+    const activityAtMs = resolveInboundAckActivityAtMs({ buffered: null, prepared, nowMs: Date.now() });
+    const ackedActivityAtMs = Number(this.inboundAckActivityAtMs.get(scopeKey) || 0);
+    if (quietWindowMs > 0
+      && ackedActivityAtMs > 0
+      && activityAtMs > 0
+      && activityAtMs <= ackedActivityAtMs + quietWindowMs) {
+      return false;
+    }
+    this.inboundAckActivityAtMs.set(scopeKey, Math.max(ackedActivityAtMs, activityAtMs || Date.now()));
+    const draft = this.pendingSharedContentInboundByScope?.get(scopeKey);
+    if (draft) {
+      draft.acknowledgedOnArrival = true;
+    }
+    return this.acknowledgeWeFlowUiaInbound(prepared);
+  }
+
+  async enqueuePendingSharedContentInbound({ bindingKey, workspaceRoot, prepared }) {
     const scopeKey = buildSharedContentScopeKey(bindingKey, workspaceRoot, prepared?.chatId);
     if (!scopeKey || !prepared) {
       return;
@@ -1721,6 +2120,10 @@ class CyberbossApp {
       { messageId: "weflow:shared-standalone" },
       queued
     );
+    if (draft.acknowledgedOnArrival) {
+      // Already answered the moment it arrived; promotion must not repeat it.
+      promoted.suppressAcknowledgement = true;
+    }
     promoted.sourceMessageIds = normalizeSourceMessageIds(queued.flatMap((message) => [
       message?.messageId,
       ...(Array.isArray(message?.sourceMessageIds) ? message.sourceMessageIds : []),
@@ -1895,9 +2298,11 @@ class CyberbossApp {
       // metadata only: it must not split otherwise contiguous quiet-window
       // input into separate model turns.
       preparedWithReference.sharedHandoffScopeKey = scopeKey;
-      if (batchIndex > 0 || promptAcknowledged) {
+      if (batchIndex > 0 || promptAcknowledged || draft.acknowledgedOnArrival) {
         // The first durable batch owns the single user-facing processing ack.
-        // Later batches belong to the same prompt and must not emit duplicates.
+        // Later batches belong to the same prompt and must not emit duplicates,
+        // and a burst that was already acknowledged on arrival (a picture with no
+        // text) must not be acknowledged again when a prompt finally arrives.
         preparedWithReference.acknowledgementStatus = "sent";
         preparedWithReference.acknowledgementAt = normalizeIsoTime(trailingPrepared.receivedAt)
           || new Date().toISOString();
@@ -2017,7 +2422,10 @@ class CyberbossApp {
     }
     if (
       this.replyObligationStore
-      && prepared.provider === "weflow-uia"
+      // Every desktop provider: an inbound turn on any of them deserves a durable
+      // reply obligation. Without one there is no deferSystemReply branch at all, so a
+      // certain send failure drops the reply instead of retrying it (measured 2026-10-02).
+      && isDesktopProvider(prepared.provider)
       && prepared.deliveryPolicy !== SILENT_DELIVERY_POLICY
       && prepared.deliveryPolicy !== MODEL_CANARY_DELIVERY_POLICY
       && obligationSourceIds.length
@@ -2254,9 +2662,17 @@ class CyberbossApp {
       provider: prepared.provider,
       messageKind: isReminderRequest ? "reminder_ack" : "inbound_ack",
     }, prepared);
+    const ackStartedAtMs = Date.now();
+    const ackReceivedAtMs = Date.parse(normalizeText(prepared?.receivedAt)) || 0;
     try {
       await this.channelAdapter.sendText(payload);
-      console.log(`[cyberboss] inbound acknowledged message=${prepared.messageId || "(unknown)"}`);
+      // The split matters: `latencyMs` is the operator's complaint measured from the
+      // moment the message was READ, `sendMs` is how much of it the write path cost.
+      // Without these two numbers "处理中 is late" is unfalsifiable.
+      console.log(
+        `[cyberboss] inbound acknowledged message=${prepared.messageId || "(unknown)"}`
+        + ` latencyMs=${ackReceivedAtMs ? Date.now() - ackReceivedAtMs : "?"} sendMs=${Date.now() - ackStartedAtMs}`
+      );
       if (isInboundTimestampRequest(prepared?.originalText)
           || isInboundTimestampRequest(prepared?.contentText)
           || isInboundTimestampRequest(prepared?.text)) {
@@ -4276,12 +4692,18 @@ class CyberbossApp {
     if (!userId || isModelCanarySenderId(userId)) {
       return null;
     }
-    const contextToken = this.channelAdapter.getKnownContextTokens()[userId] || "";
-    return {
-      userId,
-      contextToken,
-      provider: "weixin",
-    };
+    // The provider is NOT always iLink. Answering every binding with "weixin" sent
+    // a CUA-path turn's reply to the official API with a WeChat display name as the
+    // recipient (`ret=-3 errmsg=invalid arguments`), so the reply was lost even
+    // though the message had been received and processed. See resolveReplyProvider.
+    const provider = resolveReplyProvider({
+      senderId: userId,
+      cuaEnabled: this.config.wechatCuaEnabled,
+    });
+    const contextToken = provider === "weixin"
+      ? (this.channelAdapter.getKnownContextTokens()[userId] || "")
+      : "";
+    return { userId, contextToken, provider };
   }
 }
 
@@ -4784,7 +5206,7 @@ function listPendingWeFlowRevokes(source, config = {}) {
   });
 }
 
-module.exports = { CyberbossApp };
+module.exports = { CyberbossApp, formatDeferredRepliesForRetry, shouldAcknowledgeInbound };
 
 function parseChannelCommand(text) {
   const normalized = typeof text === "string" ? text.trim() : "";
@@ -5168,11 +5590,24 @@ function buildReminderSystemTrigger(reminder, config = {}) {
 }
 
 function shouldAcknowledgeInbound(prepared) {
+  // Our OWN message never earns a 处理中. An outgoing row is the account's own bubble
+  // (the ledger did not attribute it, so it is the operator - or another signed-in
+  // device - typing as this account); the pipeline records it as `self_manual` and
+  // suppresses the reply, so the acknowledgement would be pure noise in that chat.
+  // Measured 2026-10-02: a self-check message sent through the outbound path put a
+  // 处理中 into the operator's own chat while the reply itself was correctly suppressed.
+  if (prepared?.direction === "outgoing" || prepared?.origin === "self_manual") {
+    return false;
+  }
+  // The immediate "处理中" acknowledgement exists so the user knows the message
+  // arrived while the model works. It used to be gated on the WeFlow UIA bridge -
+  // the provider a desktop-driven reply travelled under - so when the channel moved
+  // to Cua (provider "wechat-cua") the acknowledgement silently stopped being sent
+  // at all: this condition was never updated. Both desktop providers behave the same
+  // way (they can send into the conversation the message came from), so both count.
+  const desktopProvider = isDesktopProvider(prepared?.provider);
   return prepared?.suppressAcknowledgement !== true
-    && (
-      prepared?.provider === "weflow-uia"
-      || prepared?.deliveryPolicy === SILENT_DELIVERY_POLICY
-    );
+    && (desktopProvider || prepared?.deliveryPolicy === SILENT_DELIVERY_POLICY);
 }
 
 /**
@@ -5188,6 +5623,25 @@ function isPriorityPendingInbound(message) {
 
 function resolvePendingInboundId(message) {
   return normalizeText(message?.pendingId) || normalizeText(message?.messageId);
+}
+
+/**
+ * Drop the "this is only a preview" note the reader adds to a picture.
+ *
+ * The reader writes `[图片]（微信只下载了缩略图 157x210，原图尚未到达）` when the
+ * original is not on disk yet, and the note is honest until the original arrives -
+ * after which keeping it would tell the model something false about the picture it
+ * is looking at.
+ */
+function stripThumbnailNotice(text) {
+  const value = typeof text === "string" ? text : "";
+  if (!value || !/缩略图|尚未到达|本地文件未取到/u.test(value)) {
+    return value;
+  }
+  return value
+    .replace(/（(?:微信只下载了)?缩略图[^）]*）/gu, "")
+    .replace(/（本地文件未取到[^）]*）/gu, "")
+    .trim();
 }
 
 function buildSharedContentBatchMessageId(prompt, messages) {
@@ -5483,17 +5937,6 @@ const DEFERRED_REPLY_NOTICE = "上轮有一条回复当时没能发出去，现�
 const DEFERRED_PLAIN_REPLY_HEADER = "===== 上轮对话遗留内容 =====";
 const DEFERRED_SYSTEM_REPLY_HEADER = "===== 期间模型主动联系 =====";
 
-function formatDeferredSystemReplyText(text) {
-  const normalized = String(text || "").trim();
-  if (!normalized) {
-    return DEFERRED_REPLY_NOTICE;
-  }
-  if (normalized.startsWith(DEFERRED_REPLY_NOTICE)) {
-    return normalized;
-  }
-  return `${DEFERRED_REPLY_NOTICE}\n\n${normalized}`;
-}
-
 function formatDeferredSystemReplyBatch(replies) {
   const grouped = groupDeferredReplies(replies);
   if (!grouped.plain.length && !grouped.system.length) {
@@ -5525,6 +5968,41 @@ function groupDeferredReplies(replies) {
     grouped.plain.push(normalizedText);
   }
   return grouped;
+}
+
+/** The channels the bot drives itself on the personal account (no reply window). */
+function isDesktopProvider(provider) {
+  // `wechat-db` is the database reader for the SAME desktop client: the message
+  // came in through the account's own database and the reply goes out through
+  // Cua. Treating it as a desktop provider is what keeps the "处理中"
+  // acknowledgement firing - the last time a channel's provider was not added
+  // here, the acknowledgement silently stopped being sent at all (see the comment
+  // in shouldAcknowledgeInbound).
+  return provider === "weflow-uia" || provider === "wechat-cua" || provider === "wechat-db";
+}
+
+/**
+ * Format one drained deferred batch for the channel it is going back to.
+ *
+ * The notice and the `===== 上轮对话遗留内容 =====` header are an artifact of the
+ * OFFICIAL channel: there a reply only exists inside a reply window, so a leftover has
+ * to be glued in front of the next answer, and the reader has to be told which part is
+ * old. The desktop channel has no window - the leftover can simply be sent as itself -
+ * so the wrapper must not be used there. It was, and the user saw it verbatim in their
+ * own chat ("小号消息渠道不应该出现「上轮有一条回复当时没能发出去，现在补上」",
+ * operator report 2026-10-02). Same migration family as the provider gates: this
+ * formatter is passed to the scheduler as a plain callback, so nothing about it
+ * announced which channel it was formatting for.
+ */
+function formatDeferredRepliesForRetry(entries) {
+  const replies = Array.isArray(entries) ? entries : [];
+  if (replies.some((entry) => isDesktopProvider(entry?.provider))) {
+    return replies
+      .map((entry) => String(entry?.text || "").trim())
+      .filter(Boolean)
+      .join("\n\n");
+  }
+  return formatDeferredSystemReplyBatch(replies);
 }
 
 function formatWechatLocalTime(receivedAt) {

@@ -460,7 +460,7 @@ class StreamDelivery {
     // stays a plain reply - no "===== 本轮模型回复 =====" glue (operator's rule,
     // 2026-09-30: 这条通道可以主动多发). Every other route keeps the prefix-merge
     // shape it was built for.
-    if (state.deferredReplyPrefix && isWeFlowUiaReplyTarget(state.replyTarget)) {
+    if (state.deferredReplyPrefix && isDesktopReplyTarget(state.replyTarget)) {
       await this.sendDeferredPrefixAsOwnMessage(state);
     }
 
@@ -776,11 +776,41 @@ class StreamDelivery {
       }
       const resultWasCertainlyNotDispatched = outcome.result?.uncertain === false
         && outcome.result?.verified !== true;
+      const dispatchFailure = new Error("the desktop send did not dispatch and nothing was typed");
+      // The flag is what `deferSystemReply` reads to decide that retrying later cannot
+      // duplicate anything; without it the deferral below silently returns false.
+      if (resultWasCertainlyNotDispatched) {
+        dispatchFailure.deliveryUncertain = false;
+      }
+      // A CERTAIN "not dispatched" result has to take the same route as a thrown certain
+      // failure: defer first, record second. Measured 2026-10-02 (twice, on the live
+      // channel): a send that came back `dispatched:false` was only RECORDED as failed -
+      // the reply never entered the deferred queue, and the user got neither the reply
+      // nor any log line saying so. The catch branch below has deferred since the first
+      // fix; this branch, which is how the CUA client reports a failed send, had not.
+      if (resultWasCertainlyNotDispatched) {
+        const deferred = await this.deferSystemReply(state, payload.text, dispatchFailure, "plain_reply");
+        if (deferred) {
+          await this.invokeReplyLifecycle(this.onReplyDeliveryDeferred, state, { error: dispatchFailure });
+          return;
+        }
+      }
       await this.invokeReplyLifecycle(this.onReplyDeliveryFailed, state, {
-        error: new Error("WeFlow UIA send did not return a verified local id"),
+        error: dispatchFailure,
         deliveryUncertain: !resultWasCertainlyNotDispatched,
       });
     } catch (error) {
+      // Defer BEFORE recording a failure. A send that certainly did not go out (the
+      // driver refused, nothing was typed) can be retried later without any risk of
+      // duplicating it - and deferring is the only path that keeps the reply alive.
+      // Measured 2026-10-02 on the CUA channel: without this call the failure was
+      // merely recorded (obligation branch) or logged (throw branch) and the user
+      // never got an answer, while every individual guard downstream looked correct.
+      const deferred = await this.deferSystemReply(state, payload.text, error, "plain_reply");
+      if (deferred) {
+        await this.invokeReplyLifecycle(this.onReplyDeliveryDeferred, state, { error });
+        return;
+      }
       if (obligationId) {
         await this.invokeReplyLifecycle(this.onReplyDeliveryFailed, state, {
           error,
@@ -946,9 +976,15 @@ class StreamDelivery {
       return false;
     }
     const target = state?.replyTarget || {};
-    const isCertainWeFlowUiaFailure = target.provider === "weflow-uia"
-      && error?.deliveryUncertain === false;
-    if (!isSystemReplyContextFailure(error) && !isCertainWeFlowUiaFailure) {
+    // "Certainly not dispatched" is what makes deferring safe: the message never
+    // left, so retrying later cannot duplicate it. This used to be gated on the
+    // WeFlow UIA bridge alone, so a CUA send that failed for a known reason (window
+    // minimized, driver down - both report deliveryUncertain === false) was NOT
+    // deferred: the reply was dropped instead of retried. Both desktop providers
+    // behave identically here, so both count.
+    const desktopProvider = target.provider === "weflow-uia" || target.provider === "wechat-cua";
+    const isCertainDesktopSendFailure = desktopProvider && error?.deliveryUncertain === false;
+    if (!isSystemReplyContextFailure(error) && !isCertainDesktopSendFailure) {
       return false;
     }
     if (!target.userId || !text) {
@@ -1301,17 +1337,38 @@ function normalizePositiveIntegerText(value) {
 }
 
 /**
- * The personal-account route (WeFlow UIA bridge), as opposed to the official bot
- * channel. It is the one route that needs no reply window, which is what decides
- * whether a leftover batch can be sent as a message of its own.
+ * The desktop route (a UI-driven personal account), as opposed to the official bot
+ * channel. What matters here is not which driver runs it but a property they share:
+ * it needs no reply window, which is what decides whether a leftover batch can be
+ * sent as a message of its own.
+ *
+ * This used to name the WeFlow UIA bridge alone. When the channel moved to Cua the
+ * predicate stopped matching the provider that was actually in use, so a deferred
+ * prefix was never attached on the new path (the same migration miss as the reply
+ * route, the inbound ack and the deferral gate - this is the fourth).
  */
-function isWeFlowUiaReplyTarget(target) {
-  return normalizeText(target?.provider) === "weflow-uia";
+function isDesktopReplyTarget(target) {
+  const provider = normalizeText(target?.provider);
+  return provider === "weflow-uia" || provider === "wechat-cua" || provider === "wechat-db";
 }
 
+/**
+ * Providers this delivery path knows how to route to, besides the default.
+ *
+ * A missing `provider` on a payload means "the official iLink channel", so any
+ * other channel has to be named explicitly. Only `weflow-uia` used to be copied:
+ * a `wechat-cua` target therefore reached `channelAdapter.sendText` with no
+ * provider, fell through to the official API, and was addressed with a WeChat
+ * DISPLAY NAME as the recipient - `sendMessage ret=-3 errmsg=invalid arguments`.
+ * The turn had run, the answer existed, and it went nowhere (measured 2026-10-01,
+ * the first complete CUA turn).
+ */
+const REPLY_ROUTE_PROVIDERS = new Set(["weflow-uia", "wechat-cua", "wechat-db"]);
+
 function applyWeFlowReplyRoute(payload, target) {
-  if (isWeFlowUiaReplyTarget(target)) {
-    payload.provider = "weflow-uia";
+  const provider = normalizeText(target?.provider);
+  if (REPLY_ROUTE_PROVIDERS.has(provider)) {
+    payload.provider = provider;
   }
   for (const key of ["weflowContact", "weflowTalker"]) {
     const value = normalizeText(target?.[key]);

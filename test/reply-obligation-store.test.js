@@ -355,3 +355,61 @@ test("claiming a notification for an unknown obligation is refused", () => {
   assert.equal(store.markFailureNotified(""), false);
 });
 
+
+test("a desktop-provider reply can open an obligation, the official channel still cannot", () => {
+  // The obligation is what makes a certain send failure deferrable at all: without
+  // one there is no deferSystemReply branch, so the reply is dropped (measured on
+  // the live CUA channel 2026-10-02). Both desktop providers must therefore be kept
+  // inside the mechanism...
+  const cua = fixture();
+  const opened = cua.store.begin({
+    sourceMessageIds: ["cua-1"],
+    provider: "wechat-cua",
+    talker: "文件传输助手",
+    accountId: "acct",
+    senderId: "文件传输助手",
+    bindingKey: "default:acct:文件传输助手",
+    workspaceRoot: "D:/ws",
+  });
+  assert.ok(opened?.entry?.id, "a CUA turn must be able to carry a durable reply promise");
+
+  // ...and the official channel must stay rejected, so this does not quietly become
+  // "every provider gets an obligation" (iLink has its own context-token lifecycle).
+  const official = fixture();
+  assert.throws(
+    () => official.store.begin({
+      sourceMessageIds: ["im-1"],
+      provider: "weixin",
+      senderId: "o9cq@im.wechat",
+      bindingKey: "default:acct:o9cq",
+      workspaceRoot: "D:/ws",
+    }),
+    /desktop-provider source message id/,
+    "the official channel must remain out of this mechanism"
+  );
+  console.log("ok   a CUA reply can open a durable obligation; the official channel still cannot");
+});
+
+test("a CUA obligation keeps its own provider across a reload", () => {
+  const cua = fixture();
+  const created = cua.store.begin({
+    sourceMessageIds: ["cua-reload-1"],
+    provider: "wechat-cua",
+    talker: "文件传输助手",
+    accountId: "acct",
+    senderId: "文件传输助手",
+    bindingKey: "default:acct:文件传输助手",
+    workspaceRoot: "D:/ws",
+  });
+  assert.equal(created.entry.sourceProvider, "wechat-cua");
+
+  // The load path used to hardcode `weflow-uia`, so every CUA obligation came back
+  // from disk labelled as the retired bridge - the same family of bug as the four
+  // provider gates fixed on 2026-10-02, and the one that would route a reply at a
+  // channel that cannot send. Measured before the fix: 13 CUA obligations on disk,
+  // all reading `weflow-uia`.
+  const reopened = new ReplyObligationStore({ filePath: cua.filePath, instanceId: "instance-b" });
+  const entry = reopened.snapshot().obligations.find((item) => item.id === created.entry.id);
+  assert.ok(entry, "the CUA obligation must survive a reload");
+  assert.equal(entry.sourceProvider, "wechat-cua");
+});

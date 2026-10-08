@@ -1,4 +1,5 @@
 const crypto = require("crypto");
+const DESKTOP_PROVIDERS = new Set(["weflow-uia", "wechat-cua", "wechat-db"]);
 const fs = require("fs");
 const path = require("path");
 
@@ -91,8 +92,8 @@ class ReplyObligationStore {
     const normalizedIds = normalizeSourceMessageIds(sourceMessageIds);
     const normalizedProvider = normalizeText(provider);
     const normalizedSenderId = normalizeText(senderId);
-    if (!normalizedIds.length || normalizedProvider !== "weflow-uia" || !normalizedSenderId) {
-      throw new Error("reply obligation requires WeFlow UIA source message ids and a sender");
+    if (!normalizedIds.length || !DESKTOP_PROVIDERS.has(normalizedProvider) || !normalizedSenderId) {
+      throw new Error("reply obligation requires a desktop-provider source message id and a sender");
     }
     const id = buildReplyObligationId({
       sourceMessageIds: normalizedIds,
@@ -523,11 +524,12 @@ function normalizeState(raw, store) {
 function normalizeEntry(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const sourceMessageIds = normalizeSourceMessageIds(raw.sourceMessageIds);
+  const sourceProvider = normalizeText(raw.sourceProvider);
   const status = normalizeText(raw.status);
   const terminal = raw.terminal === true;
   const terminalOutcome = normalizeText(raw.terminalOutcome);
   if (!/^reply-obligation:[a-f0-9]{64}$/.test(normalizeText(raw.id))
-    || normalizeText(raw.sourceProvider) !== "weflow-uia"
+    || !DESKTOP_PROVIDERS.has(sourceProvider)
     || !sourceMessageIds.length
     || !normalizeText(raw.senderId)
     || (!terminal && !OPEN_STATUSES.has(status))
@@ -545,7 +547,11 @@ function normalizeEntry(raw) {
   }
   return {
     id: normalizeText(raw.id),
-    sourceProvider: "weflow-uia",
+    // Keep the provider the entry was written with. This used to hardcode
+    // `weflow-uia`, so every `wechat-cua` obligation came back from a load labelled
+    // as the retired bridge - the sixth instance of the same family of bug (measured
+    // 2026-10-02: 13 CUA obligations on disk all read `weflow-uia`).
+    sourceProvider,
     sourceMessageIds,
     talker: normalizeText(raw.talker),
     accountId: normalizeText(raw.accountId),

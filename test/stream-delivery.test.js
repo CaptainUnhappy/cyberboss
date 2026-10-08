@@ -760,6 +760,165 @@ test("uncertain WeFlow UIA failure is not deferred", async () => {
   assert.deepEqual(deferred, []);
 });
 
+test("WeChat CUA reply target is forwarded as the exclusive outbound provider", async () => {
+  const { sent, streamDelivery } = createHarness();
+  streamDelivery.queueReplyTargetForThread("thread-cua-route", {
+    userId: "文件传输助手",
+    contextToken: "",
+    provider: "wechat-cua",
+  });
+
+  await runCompletedTurn(streamDelivery, {
+    threadId: "thread-cua-route",
+    turnId: "turn-cua-route",
+    itemId: "item-cua-route",
+    text: "cua route",
+  });
+
+  assert.deepEqual(sent, [{
+    userId: "文件传输助手",
+    text: "cua route",
+    contextToken: "",
+    provider: "wechat-cua",
+  }]);
+});
+
+test("certain WeChat CUA failure defers the reply and keeps its CUA route", async () => {
+  const attempts = [];
+  const deferred = [];
+  const { sent, streamDelivery } = createHarness({
+    async sendText(payload) {
+      attempts.push(payload);
+      const error = new Error(
+        '"文件传输助手" is not the open conversation and foreground switching is disabled '
+        + "(CYBERBOSS_WECHAT_CUA_NO_FOREGROUND_SWITCH); the reply should be deferred rather "
+        + "than stealing the foreground"
+      );
+      error.deliveryUncertain = false;
+      throw error;
+    },
+  });
+  streamDelivery.onDeferredSystemReply = async (payload) => {
+    deferred.push(payload);
+  };
+  streamDelivery.queueReplyTargetForThread("thread-cua-certain-failure", {
+    userId: "文件传输助手",
+    contextToken: "",
+    provider: "wechat-cua",
+  });
+
+  await assert.doesNotReject(() => runCompletedTurnWithResultOnly(streamDelivery, {
+    threadId: "thread-cua-certain-failure",
+    turnId: "turn-cua-certain-failure",
+    text: "补发验证",
+  }));
+
+  assert.deepEqual(sent, []);
+  assert.equal(attempts.length, 1);
+  assert.equal(deferred.length, 1);
+  assert.equal(deferred[0].threadId, "thread-cua-certain-failure");
+  assert.equal(deferred[0].userId, "文件传输助手");
+  assert.equal(deferred[0].text, "补发验证");
+  assert.equal(deferred[0].kind, "plain_reply");
+  // Without the provider the retry addresses the official iLink channel instead,
+  // which is the failure mode measured on 2026-10-02 (`sendMessage ret=-3`).
+  assert.equal(deferred[0].provider, "wechat-cua");
+});
+
+test("uncertain WeChat CUA failure is never deferred", async () => {
+  const attempts = [];
+  const deferred = [];
+  const { sent, streamDelivery } = createHarness({
+    async sendText(payload) {
+      attempts.push(payload);
+      const error = new Error("cua-driver: session has ended");
+      error.deliveryUncertain = true;
+      throw error;
+    },
+  });
+  streamDelivery.onDeferredSystemReply = async (payload) => {
+    deferred.push(payload);
+  };
+  streamDelivery.queueReplyTargetForThread("thread-cua-uncertain-failure", {
+    userId: "文件传输助手",
+    contextToken: "",
+    provider: "wechat-cua",
+  });
+
+  await runCompletedTurnWithResultOnly(streamDelivery, {
+    threadId: "thread-cua-uncertain-failure",
+    turnId: "turn-cua-uncertain-failure",
+    text: "不要重复投递",
+  });
+
+  assert.deepEqual(sent, []);
+  assert.equal(attempts.length, 1);
+  assert.deepEqual(deferred, []);
+});
+
+test("a certain not-dispatched RESULT is deferred, not just recorded", async () => {
+  // Measured live on 2026-10-02, twice: the CUA client reports a failed send as a
+  // RESULT (`dispatched:false`, `uncertain:false`), not as a throw. That branch only
+  // recorded the failure, so the reply never entered the deferred queue and the user
+  // got nothing - while the throw branch had deferred since the first fix.
+  const deferred = [];
+  const { sent, streamDelivery } = createHarness({
+    async sendText() {
+      return { dispatched: false, verified: false, localId: "", uncertain: false, verificationError: "text stayed in the composer" };
+    },
+  });
+  streamDelivery.onDeferredSystemReply = async (payload) => {
+    deferred.push(payload);
+  };
+  streamDelivery.queueReplyTargetForThread("thread-cua-certain-result", {
+    userId: "柳毓琳",
+    contextToken: "",
+    provider: "wechat-cua",
+    // A tracked reply is the production shape for a desktop reply: without an obligation
+    // the stream treats the turn as fire-and-forget and never reaches the branch.
+    replyObligationId: `reply-obligation:${"e".repeat(64)}`,
+  });
+  streamDelivery.onReplyDeliveryDeferred = async () => {};
+
+  await runCompletedTurnWithResultOnly(streamDelivery, {
+    threadId: "thread-cua-certain-result",
+    turnId: "turn-cua-certain-result",
+    text: "这条必须补发",
+  });
+
+  assert.deepEqual(sent, []);
+  assert.equal(deferred.length, 1, "a certain not-dispatched result must be deferred");
+  assert.equal(deferred[0].text, "这条必须补发");
+  assert.equal(deferred[0].provider, "wechat-cua");
+});
+
+test("an UNCONFIRMED send result stays uncertain and is never deferred", async () => {
+  // The other half: if the client cannot prove nothing left (the composer is empty and
+  // no row appeared), re-sending later could duplicate a message the user already got.
+  const deferred = [];
+  const { streamDelivery } = createHarness({
+    async sendText() {
+      return { dispatched: false, verified: false, localId: "", uncertain: true, verificationError: "no preview row" };
+    },
+  });
+  streamDelivery.onDeferredSystemReply = async (payload) => {
+    deferred.push(payload);
+  };
+  streamDelivery.queueReplyTargetForThread("thread-cua-uncertain-result", {
+    userId: "柳毓琳",
+    contextToken: "",
+    provider: "wechat-cua",
+  });
+
+  await runCompletedTurnWithResultOnly(streamDelivery, {
+    threadId: "thread-cua-uncertain-result",
+    turnId: "turn-cua-uncertain-result",
+    text: "不要重复投递",
+  });
+
+  assert.deepEqual(deferred, []);
+});
+
 test("system send_message retries explicitly without context after a stale-token failure", async () => {
   const attempts = [];
   const { sent, streamDelivery } = createHarness({
@@ -1173,4 +1332,50 @@ test("media-only WeFlow reply verifies the obligation with a stable delivery key
   assert.equal(lifecycle[0][1].sha256, "e".repeat(64));
   assert.equal(lifecycle[1][1].localId, "61");
   assert.equal(lifecycle[2][1].hadFinalReply, true);
+});
+
+test("an ordinary reply keeps the provider of the channel it arrived on", async () => {
+  // Measured 2026-10-01 on the first complete CUA turn: the reply payload carried
+  // no provider, so it fell through to the official iLink API and was addressed
+  // with a WeChat display name - `sendMessage ret=-3 errmsg=invalid arguments`.
+  // The turn had run and produced an answer; the answer went nowhere.
+  const { sent, streamDelivery } = createHarness();
+  streamDelivery.queueReplyTargetForThread("thread-cua", {
+    userId: "文件传输助手",
+    contextToken: "",
+    provider: "wechat-cua",
+  });
+
+  await runCompletedTurn(streamDelivery, {
+    threadId: "thread-cua",
+    turnId: "turn-cua",
+    itemId: "item-cua",
+    text: "answer from the model",
+  });
+
+  assert.equal(sent.length, 1, "the reply must be delivered exactly once");
+  assert.equal(sent[0].provider, "wechat-cua", "an answer must go back over the channel its message arrived on");
+  assert.equal(sent[0].userId, "文件传输助手");
+});
+
+test("an official-channel reply is left on the official channel", async () => {
+  // The other half of the same rule: `weixin` is the default when no provider is
+  // set, so it must stay unnamed rather than being copied around.
+  const { sent, streamDelivery } = createHarness();
+  streamDelivery.queueReplyTargetForThread("thread-im", {
+    userId: "o9cq803f7eEyaiOaPX094zYZyws0@im.wechat",
+    contextToken: "ctx-im",
+    provider: "weixin",
+  });
+
+  await runCompletedTurn(streamDelivery, {
+    threadId: "thread-im",
+    turnId: "turn-im",
+    itemId: "item-im",
+    text: "official answer",
+  });
+
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].provider, undefined, "the official channel stays the implicit default");
+  assert.equal(sent[0].contextToken, "ctx-im");
 });

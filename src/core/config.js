@@ -31,6 +31,12 @@ function readConfig() {
     userGender: readTextEnv("CYBERBOSS_USER_GENDER") || "female",
     allowedUserIds: readListEnv("CYBERBOSS_ALLOWED_USER_IDS"),
     channel: readTextEnv("CYBERBOSS_CHANNEL") || "weixin",
+    // Optional *declaration* of which message channels this machine is meant to
+    // run (`ilink`, `weflow-uia`). Empty means "do not filter": every channel
+    // stays eligible and availability is derived from the existing keys, so
+    // setting this can never change what the bot does — only what `doctor`
+    // reports on. See the dual-channel contract note.
+    enabledChannels: readListEnv("CYBERBOSS_ENABLED_CHANNELS").map((item) => item.toLowerCase()),
     runtime: readTextEnv("CYBERBOSS_RUNTIME") || "codex",
     timelineCommand: readTextEnv("CYBERBOSS_TIMELINE_COMMAND") || "timeline-for-agent",
     accountId: readTextEnv("CYBERBOSS_ACCOUNT_ID"),
@@ -75,6 +81,63 @@ function readConfig() {
     startWithWechatCliInbox: mode === "start"
       && readBoolEnv("CYBERBOSS_ENABLE_WECHAT_CLI_INBOX")
       && Boolean(readTextEnv("CYBERBOSS_WECHAT_CLI_INBOX_CHAT")),
+    // RDP-free outbound: drive the WeChat desktop client on THIS session through
+    // Cua Driver instead of the UIA bridge that lives in an isolated session.
+    // Off by default: it costs one foreground click per conversation switch, so it
+    // must be a deliberate operator choice.
+    wechatCuaEnabled: readBoolEnv("CYBERBOSS_ENABLE_WECHAT_CUA"),
+    wechatCuaChatByTalker: readTextEnv("CYBERBOSS_CUA_CHAT_BY_TALKER"),
+    // The inbound half of the same path. Opt-in for the same reason as the
+    // outbound one, plus: a "message" here is a changed conversation row, and a
+    // deep read costs a foreground click.
+    wechatCuaInboxEnabled: mode === "start" && readBoolEnv("CYBERBOSS_ENABLE_WECHAT_CUA_INBOX"),
+    wechatCuaInboxDeepRead: readBoolEnv("CYBERBOSS_WECHAT_CUA_INBOX_DEEP_READ"),
+    // How often the open conversation is read. This is the FIRST half of the operator's
+    // "处理中 is not the first thing that arrives" complaint: at 3000ms a message could
+    // sit unread for three seconds before the acknowledgement was even attempted. A
+    // poll costs one snapshot (~150ms over the MCP transport), so 1500ms is cheap.
+    wechatCuaInboxPollMs: readIntEnv("CYBERBOSS_WECHAT_CUA_POLL_MS") || 1_500,
+    wechatCuaAllowPeers: readTextEnv("CYBERBOSS_WECHAT_CUA_ALLOW_PEERS"),
+    // The database reader: the same conversation, read from the SQLCipher files
+    // instead of from pixels. Strictly more information (sender wxid, server id,
+    // full body, a direction that is read rather than inferred) and no foreground
+    // cost, so it supersedes the CUA *reader* while the CUA *writer* keeps sending.
+    // Opt-in: it needs the account's key, which only a memory read of the running
+    // WeChat can produce.
+    wechatDbInboxEnabled: mode === "start" && readBoolEnv("CYBERBOSS_ENABLE_WECHAT_DB_INBOX"),
+    wechatDbKey: readTextEnv("CYBERBOSS_WECHAT_DB_KEY"),
+    wechatDbDataDir: readTextEnv("CYBERBOSS_WECHAT_DB_DIR") || readTextEnv("WECHAT_DATA_DIR"),
+    wechatDbWxid: readTextEnv("CYBERBOSS_WECHAT_DB_WXID") || readTextEnv("WXID"),
+    wechatDbAccountDir: readTextEnv("CYBERBOSS_WECHAT_DB_ACCOUNT_DIR"),
+    wechatDbSelfWxid: readTextEnv("CYBERBOSS_WECHAT_DB_SELF_WXID"),
+    wechatDbCacheDir: readTextEnv("CYBERBOSS_WECHAT_DB_CACHE_DIR"),
+    wechatDbPythonCommand: readTextEnv("CYBERBOSS_WECHAT_DB_PYTHON") || "python",
+    // Which conversations to watch. Display names or wxids both work; the reader
+    // resolves either. Empty falls back to the WeFlow inbox scope, which the
+    // operator has already curated, rather than to "every conversation on the
+    // account" - a bot holding a real WeChat account must not start answering
+    // strangers because a variable was left unset.
+    wechatDbInboxChats: (readTextEnv("CYBERBOSS_WECHAT_DB_INBOX_CHATS")
+      || readTextEnv("CYBERBOSS_WEFLOW_INBOX_CHATS")
+      || readTextEnv("CYBERBOSS_WEFLOW_INBOX_CHAT"))
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean),
+    wechatDbInboxPollMs: readIntEnv("CYBERBOSS_WECHAT_DB_POLL_MS") || 2_000,
+    wechatDbInboxHistoryLimit: readIntEnv("CYBERBOSS_WECHAT_DB_HISTORY_LIMIT") || 50,
+    wechatDbInboxReplayOnStart: readBoolEnv("CYBERBOSS_WECHAT_DB_REPLAY_ON_START"),
+    wechatDbInboxReplayLimit: readIntEnv("CYBERBOSS_WECHAT_DB_REPLAY_LIMIT") || 20,
+    wechatDbInboxCursorFile: path.join(stateDir, "wechat-db-inbox-cursor.json"),
+    wechatDbReaderScript: path.resolve(__dirname, "..", "..", "scripts", "wechat-db-inbox-read.py"),
+    // WeChat downloads a picture's original only when the conversation is shown,
+    // so a message that arrived as a preview gets one foreground click to fetch
+    // it. On by default because the alternative is answering a 94x210 thumbnail.
+    wechatDbImageUpgrade: readBoolEnv("CYBERBOSS_WECHAT_DB_IMAGE_UPGRADE") !== false,
+    wechatDbImageUpgradeWaitMs: readIntEnv("CYBERBOSS_WECHAT_DB_IMAGE_UPGRADE_WAIT_MS") || 2_500,
+    // Opt-in: never take the foreground, not even for the 150-300ms activation a
+    // conversation switch costs. A reply whose conversation is not already open is
+    // then deferred instead of being delivered now.
+    wechatCuaNoForegroundSwitch: readBoolEnv("CYBERBOSS_WECHAT_CUA_NO_FOREGROUND_SWITCH"),
     weflowBaseUrl: readTextEnv("CYBERBOSS_WEFLOW_BASE_URL") || "http://127.0.0.1:5031",
     weflowBridgeBaseUrl: readTextEnv("CYBERBOSS_WEFLOW_BRIDGE_BASE_URL") || "http://127.0.0.1:8766",
     weflowBridgeTimeoutMs: readIntEnv("CYBERBOSS_WEFLOW_BRIDGE_TIMEOUT_MS") || 30_000,
