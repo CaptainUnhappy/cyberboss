@@ -20,6 +20,13 @@
  *    (see `DeferredSystemReplyStore#enqueue`);
  *  - backoff is 30s, 1m, 2m, 5m (capped), 8 attempts, then `onGiveUp` and the entry
  *    is restored to the queue so an operator or the repair session can see it;
+ *  - the attempt cap is **per entry**, not per queue: `maxAttemptsFor(entry)` lets the
+ *    caller keep giving up on the official channel (whose reply window is gone anyway)
+ *    while a personal-account/desktop entry, which can be sent at any time, is retried
+ *    until it lands. Measured 2026-10-08: ten `weflow-uia` entries created days
+ *    earlier were retried eight times each on a deployment that no longer runs that
+ *    bridge, marked `exhausted`, and then waited for the sender's next message - the
+ *    operator read that as "the bot still does not send by itself";
  *  - attempts for the same sender never overlap (`running` guard), and a sender with
  *    nothing queued costs nothing.
  *
@@ -48,6 +55,7 @@ class DeferredReplyRetryScheduler {
     send,
     format,
     onGiveUp = () => {},
+    onStillFailing = () => {},
     log = () => {},
     now = () => Date.now(),
     setTimeoutFn = setTimeout,
@@ -55,6 +63,7 @@ class DeferredReplyRetryScheduler {
     firstDelayMs = DEFAULT_FIRST_DELAY_MS,
     maxDelayMs = DEFAULT_MAX_DELAY_MS,
     maxAttempts = DEFAULT_MAX_ATTEMPTS,
+    maxAttemptsFor = null,
   } = {}) {
     if (!store || typeof store.drainForSender !== "function" || typeof store.enqueue !== "function") {
       throw new Error("DeferredReplyRetryScheduler requires a deferred reply store");
@@ -69,6 +78,8 @@ class DeferredReplyRetryScheduler {
     this.send = send;
     this.format = format;
     this.onGiveUp = onGiveUp;
+    this.onStillFailing = onStillFailing;
+    this.stillFailing = new Set();
     this.log = log;
     this.now = now;
     this.setTimeoutFn = setTimeoutFn;
@@ -76,6 +87,12 @@ class DeferredReplyRetryScheduler {
     this.firstDelayMs = firstDelayMs;
     this.maxDelayMs = maxDelayMs;
     this.maxAttempts = maxAttempts;
+    // Per-entry cap: `Infinity` (or null) means "keep retrying for as long as the
+    // process lives". Defaults to the flat cap so nothing changes for callers that do
+    // not care about the channel.
+    this.maxAttemptsFor = typeof maxAttemptsFor === "function"
+      ? maxAttemptsFor
+      : () => maxAttempts;
     this.timers = new Map();
     this.running = new Set();
     this.stopped = false;
@@ -168,13 +185,15 @@ class DeferredReplyRetryScheduler {
       let earliest = Infinity;
       for (const entry of entries) {
         const attempts = (Number(entry.attemptCount) || 0) + 1;
+        const cap = Number(this.maxAttemptsFor(entry));
+        const capped = Number.isFinite(cap) && cap > 0;
         const updated = {
           ...entry,
           attemptCount: attempts,
           lastError: message,
           failedAt: new Date(this.now()).toISOString(),
         };
-        if (attempts >= this.maxAttempts) {
+        if (capped && attempts >= cap) {
           updated.exhausted = true;
           updated.nextRetryAtMs = null;
           this.store.enqueue(updated);
@@ -189,6 +208,12 @@ class DeferredReplyRetryScheduler {
         this.store.enqueue(updated);
         requeued += 1;
         earliest = Math.min(earliest, delay);
+        // A channel that cannot give up must still say when it stopped being a hiccup:
+        // this marks the attempt where a capped channel would have retired the entry.
+        if (!capped && attempts >= this.maxAttempts && !this.stillFailing.has(entry.id)) {
+          this.stillFailing.add(entry.id);
+          this.onStillFailing(updated, attempts);
+        }
       }
       this.log(
         `deferred retry failed sender=${senderId} count=${entries.length} requeued=${requeued} givenUp=${givenUp}: ${message}`,

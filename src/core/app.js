@@ -57,7 +57,7 @@ const { resolvePreferredSenderId, resolvePreferredWorkspaceRoot } = require("./d
 const { StreamDelivery } = require("./stream-delivery");
 const { ThreadStateStore } = require("./thread-state-store");
 const { DeferredSystemReplyStore } = require("./deferred-system-reply-store");
-const { DeferredReplyRetryScheduler } = require("./deferred-reply-retry-scheduler");
+const { DeferredReplyRetryScheduler, DEFAULT_MAX_ATTEMPTS } = require("./deferred-reply-retry-scheduler");
 const { SystemMessageQueueStore } = require("./system-message-queue-store");
 const { SystemMessageDispatcher } = require("./system-message-dispatcher");
 const { TimelineScreenshotQueueStore } = require("./timeline-screenshot-queue-store");
@@ -371,6 +371,11 @@ class CyberbossApp {
       console.warn(`[cyberboss] voice transcription warmup failed: ${formatErrorMessage(error)}`);
     });
     await this.ensureWeFlowCanaryInboxStarted();
+    // CUA drives this desktop, and a foreground delivery has to give the focus back
+    // itself - the driver only usually does (see foreground-guard.js). Start that
+    // helper here: its one-off compile is free during startup and expensive inside the
+    // first reply.
+    this.warmUpCuaForegroundGuard();
     await this.ensureWechatDbInboxStarted();
     await this.ensureWeChatCuaInboxStarted();
     if (this.config.startWithRestartNotification) {
@@ -747,6 +752,27 @@ class CyberbossApp {
       await worker.stop().catch(() => {});
     }
     return source;
+  }
+
+  /**
+   * Bring the CUA foreground helper up while the bot is still starting.
+   *
+   * Nothing here is a hard dependency: when the helper cannot start (no PowerShell, a
+   * non-Windows host, the env switch off) the channel keeps the driver's own
+   * best-effort restore, which is exactly the pre-fix behaviour. It only matters that
+   * the one-off `Add-Type` compile is not paid inside the first foreground action.
+   */
+  warmUpCuaForegroundGuard() {
+    if (!this.config.wechatCuaEnabled && !this.config.wechatCuaInboxEnabled && !this.config.wechatDbInboxEnabled) {
+      return;
+    }
+    try {
+      const { warmUpForegroundGuard } = require("../integrations/wechat-cua/foreground-guard");
+      const started = warmUpForegroundGuard();
+      console.log(`[cyberboss] cua foreground guard ${started ? "warming up" : "disabled"}`);
+    } catch (error) {
+      console.warn(`[cyberboss] cua foreground guard could not start: ${formatErrorMessage(error)}`);
+    }
   }
 
   async ensureWeChatCuaInboxStarted() {
@@ -1819,10 +1845,61 @@ class CyberbossApp {
         format: formatDeferredRepliesForRetry,
         log: (message) => console.warn(`[cyberboss] ${message}`),
         onGiveUp: (entry) => console.warn(`[cyberboss] deferred reply gave up id=${entry.id} error=${entry.lastError}`),
+        // A channel that never gives up still has to say when a failure stopped being a
+        // hiccup: this fires once per entry, on the attempt where a capped channel would
+        // have retired it. Nothing watches `exhausted` for desktop entries any more, so
+        // without this line a desktop channel that is down for an hour looks like
+        // ordinary retry noise.
+        onStillFailing: (entry, attempts) => console.warn(
+          `[cyberboss] deferred reply still failing after ${attempts} attempts id=${entry.id} `
+          + `provider=${entry.provider || "(official)"} error=${entry.lastError}`
+        ),
+        // The cap is per channel, because the channels differ in kind: the official
+        // bot channel can only reply inside a window opened by the sender's own
+        // message, so retrying a stale official reply is pointless - while the
+        // personal account can be spoken to at any time, and the operator's rule is
+        // that it may not sit on an unsent reply (2026-10-08: "the 小号 channel is not
+        // restricted from sending on its own, only the official ilinkbot channel is").
+        maxAttemptsFor: (entry) => (isDesktopProvider(entry?.provider) ? Number.POSITIVE_INFINITY : DEFAULT_MAX_ATTEMPTS),
         send: ({ senderId, text, entries }) => this.deliverDeferredReplyBatch({ senderId, text, entries }),
       });
     }
     return this.deferredReplyRetrySchedulerInstance;
+  }
+
+  /**
+   * The desktop channel this process can actually send over, or "".
+   *
+   * A deferred entry remembers the channel it was created on, which is right - but an
+   * entry can outlive that channel. Measured 2026-10-08: ten `weflow-uia` replies from
+   * 09-30/10-02 were retried eight times each on a deployment whose WeFlow UIA bridge
+   * no longer runs, so every attempt died with "WeChat main window was not found", the
+   * entries were marked `exhausted`, and the operator saw replies arrive only as the
+   * "上轮有一条回复当时没能发出去" leftover. The entry is not wrong; the route is
+   * stale. So: a desktop entry whose channel is not live in this process is re-routed
+   * to the one that is.
+   */
+  liveDesktopProvider() {
+    if (this.config.wechatCuaEnabled === true) {
+      return "wechat-cua";
+    }
+    if (this.config.weflowBridgeBaseUrl) {
+      return "weflow-uia";
+    }
+    return "";
+  }
+
+  isDesktopSendChannelLive(provider) {
+    // CUA replaces the WeFlow UIA bridge as this desktop's writer (they drive the same
+    // window and would fight over the foreground), so when it is enabled every desktop
+    // reply - including one born on `weflow-uia` - belongs to CUA.
+    if (provider === "wechat-cua" || provider === "wechat-db") {
+      return this.config.wechatCuaEnabled === true;
+    }
+    if (provider === "weflow-uia") {
+      return this.config.wechatCuaEnabled !== true && Boolean(this.config.weflowBridgeBaseUrl);
+    }
+    return false;
   }
 
   /**
@@ -1848,7 +1925,12 @@ class CyberbossApp {
     // wrong door. This is the same migration miss as the reply route, the inbound ack,
     // the deferral gate and the leftover prefix - the fifth.
     if (isDesktopProvider(route.provider)) {
-      payload.provider = route.provider;
+      payload.provider = this.isDesktopSendChannelLive(route.provider)
+        ? route.provider
+        : (this.liveDesktopProvider() || route.provider);
+      if (payload.provider !== route.provider) {
+        this.noteDeferredReroute(entries, route.provider, payload.provider);
+      }
     }
     if (route.weflowContact) {
       payload.weflowContact = route.weflowContact;
@@ -1862,8 +1944,29 @@ class CyberbossApp {
     return this.channelAdapter.sendText(payload);
   }
 
+  /** Say it once per entry, not once per retry. */
+  noteDeferredReroute(entries, from, to) {
+    if (!this.deferredRerouteNoted) {
+      this.deferredRerouteNoted = new Set();
+    }
+    for (const entry of Array.isArray(entries) ? entries : []) {
+      const id = normalizeText(entry?.id);
+      if (!id || this.deferredRerouteNoted.has(id)) {
+        continue;
+      }
+      this.deferredRerouteNoted.add(id);
+      console.warn(
+        `[cyberboss] deferred reply re-routed id=${id} from=${from || "(none)"} to=${to} `
+        + "(the channel it was created on is not running in this process)"
+      );
+    }
+  }
+
   primeDeferredRepliesForSender(normalized) {
-    if (!normalized?.accountId || !normalized?.senderId || !normalized?.contextToken) {
+    // The context token is an official-channel requirement: a desktop reply needs
+    // none, and requiring one here meant a leftover on the personal account was only
+    // ever flushed if the sender's next message happened to carry a token.
+    if (!normalized?.accountId || !normalized?.senderId) {
       return;
     }
     const pendingReplies = this.deferredSystemReplyQueue.drainForSender(normalized.accountId, normalized.senderId);

@@ -51,6 +51,7 @@ const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const { createMcpTransport } = require("./mcp-transport");
+const { sharedForegroundGuard } = require("./foreground-guard");
 
 const DRIVER = process.env.CUA_DRIVER
   || "C:\\Users\\79388\\AppData\\Local\\Programs\\Cua\\cua-driver\\bin\\cua-driver.exe";
@@ -194,14 +195,38 @@ class CuaSession {
   /**
    * @param {string} [label] session label; stable labels are what make a session
    *   revivable rather than merely replaceable.
-   * @param {{exec?: Function, driver?: string}} [options] `exec` is the process
-   *   seam, injected by tests so the recovery logic runs without a desktop.
+   * @param {{exec?: Function, driver?: string, foregroundGuard?: object|null}} [options]
+   *   `exec` is the process seam, injected by tests so the recovery logic runs without
+   *   a desktop. `foregroundGuard` gives the foreground back after a foreground
+   *   delivery; a session with an injected `exec` gets **no** guard, because that seam
+   *   exists exactly so a test never touches the operator's real desktop.
    */
-  constructor(label, { exec = defaultExec, driver = DRIVER } = {}) {
+  constructor(label, { exec = defaultExec, driver = DRIVER, foregroundGuard } = {}) {
     this.session = label || `cyberboss-${process.pid}-${Date.now()}`;
     this.exec = exec;
     this.driver = driver;
     this.revivals = 0;
+    // undefined = resolve on first foreground call (see foregroundGuardFor); null =
+    // explicitly off; an object = an injected guard.
+    this.foregroundGuard = foregroundGuard;
+  }
+
+  /**
+   * Which guard, if any, this call needs.
+   *
+   * Only calls that ask for `delivery_mode: "foreground"` take the user's foreground
+   * at all, and only a session driving the REAL driver can hand it back - an injected
+   * `exec` is the offline/test seam, so it never starts a helper. Resolving lazily (not
+   * in the constructor) also means the reader path pays nothing: a session that only
+   * reads windows never compiles the Win32 helper.
+   */
+  foregroundGuardFor(args) {
+    if (args?.delivery_mode !== "foreground") return null;
+    if (this.foregroundGuard === null) return null;
+    if (this.foregroundGuard) return this.foregroundGuard;
+    if (this.exec !== defaultExec) return null;
+    this.foregroundGuard = sharedForegroundGuard();
+    return this.foregroundGuard;
   }
 
   /** One raw call. Never throws: failures come back as `{__failed, payload}`. */
@@ -227,8 +252,38 @@ class CuaSession {
    * Retrying is safe precisely because the driver *rejects* the call instead of
    * executing it - a refused `type_text` typed nothing - and it happens exactly
    * once, so a genuinely dead driver cannot turn into an unbounded retry loop.
+   *
+   * This is also the ONE place that gives the foreground back. Every call that asks
+   * the driver for `delivery_mode: "foreground"` (a conversation switch, the sending
+   * newline, the 发送 button, the Return fallback) transiently owns the user's
+   * foreground, and 0.31.0 only *usually* hands it back - so the guard remembers the
+   * window the user was in and restores it when the driver did not. Wrapping here
+   * rather than at the five call sites is deliberate: a sixth foreground action added
+   * later cannot forget to do it (see foreground-guard.js for the measurements).
    */
   call(tool, args) {
+    const guard = this.foregroundGuardFor(args);
+    if (!guard) {
+      return this.dispatch(tool, args);
+    }
+    let token = null;
+    try {
+      token = guard.begin();
+    } catch { /* a guard that cannot even say where the focus was has nothing to restore */ }
+    try {
+      return this.dispatch(tool, args);
+    } finally {
+      // Best effort by contract: nothing about giving the focus back may fail a send.
+      if (token) {
+        try {
+          guard.endIfStolen(token, args?.pid);
+        } catch { /* the reply already reached the chat */ }
+      }
+    }
+  }
+
+  /** One call plus the two revivals this client has always done. */
+  dispatch(tool, args) {
     const res = this.raw(tool, args);
     if (tool === "start_session") return res;
     if (isSessionEnded(res)) {

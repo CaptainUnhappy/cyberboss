@@ -61,6 +61,8 @@ Cua Driver 自身需要：0.31.0 或更新（`cua-driver status`），常驻守�
 | 发图片 | **做不到**：`clipboard_write({image_path})` 返回 `clipboard_unavailable` |
 | 微信**被最小化** | 零前台自动恢复（`ShowWindow(SW_SHOWNOACTIVATE)`，前台 pid 不变）后继续发送 |
 
+**"焦点自动归还"从 2026-10-08 起不再只靠驱动。** 驱动对前台档的归还是尽力而为（同一套调用实测出现过 131/136ms 后归还、零激活、以及抢走 15 秒不还三种结果，见上游 [#2206](https://github.com/trycua/cua/issues/2206)），所以客户端自己接管了这一半：每个 `delivery_mode: "foreground"` 的调用前后各一次 `GetForegroundWindow` / `SetForegroundWindow`（`src/integrations/wechat-cua/foreground-guard.js`，常驻 PowerShell 里编译一次 Win32），**并且只在"前台确实被我们刚驱动的那个进程占着"时才还**——用户在这 150–300ms 内点了别的窗口，前台就是他的。可复跑的只读探针：`node scripts/cua-foreground-guard-probe.js`。**指针不在其列**：前台档仍会把鼠标指针搬走且不还，守卫不碰它（详见 `.agents/notes/implemented/bug-fix/2026-10-08-cua-foreground-guard.md`）。
+
 ### 发送路径：三条都量过（2026-10-02，50ms 采样 `GetForegroundWindow`，停在最前的是 chrome 12744、微信 20384）
 
 | 发送方式 | 发出去了吗 | 前台代价 |
@@ -174,6 +176,7 @@ UIA 树不告诉你方向：对方发的和自己发的都是同样宽、同样 
 8. **身份是显示名不是 wxid**：所以 `CYBERBOSS_CUA_CHAT_BY_TALKER` 必须显式配置，绑定的 `senderId` 也是显示名。
 9. **义务账本里也要认对 provider**：`reply-obligations.json` 的读回归一化曾经把每一行都写成 `weflow-uia`（包括 CUA 行），于是"谁欠一条回复"的账本指向一个不能发信的通道。第六处同族 bug，已修并有回归测试。
 10. **补发内容不带官方通道的包装**：`上轮有一条回复当时没能发出去，现在补上。/===== 上轮对话遗留内容 =====` 是为"一条出站必须占用一次回复窗口"的官方通道准备的。这条通道没有窗口、随时能发，遗留内容就是一条普通回复 —— 格式器 `formatDeferredRepliesForRetry`（`src/core/app.js`）按批次来源分流，桌面类 provider 只拼正文。用户实测把这句通知引用回来过（2026-10-02）。
+11. **延迟补发按通道分层（2026-10-08）**：桌面条目**无限重试**（30s/1m/2m/5m 封顶，跨过第 8 次时打一行 `deferred reply still failing`），官方条目仍是最多 8 次；出生通道已消失的条目（例如只跑 CUA 的部署里那些 `weflow-uia` 积压）在发送时**改道**到本进程活的桌面通道；"下一条入站补发"不再要求 `context_token`。起因是操作者原话「小号消息渠道不会被限制主动发送消息的(只有官方ilinkbot通道才有限制)」，实测那批积压被逐条重试 8 次后全部 `givenUp`。取舍见 `.agents/notes/implemented/bug-fix/2026-10-08-deferred-retry-desktop-unbounded.md`。
 
 ## 验收与自检
 
@@ -189,6 +192,8 @@ node scripts/cua-wechat-inject-live.js 文件传输助手 "文本" --clear
 node scripts/cua-wechat-directions-live.js "柳毓琳" "Azzy"
                                                  # 逐条打印真实会话里每个气泡的方向
                                                  # (IN(peer)/OUT(us)) 与 green share
+node scripts/cua-foreground-guard-probe.js       # 焦点守卫：读前台属主 + 三条拒绝路径
+                                                 # (already/not-ours/gone)，不发消息、不动窗口
 ```
 
 `inject-live` 会自己重试到写入成功：它和机器人的轮询在抢同一个快照，这是**跨进程**才有的竞争（机器人自己进程内的读写不可能交错，因为驱动调用是同步的）。

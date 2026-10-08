@@ -127,6 +127,17 @@ Status: proposed
 - [UIA 派发归还前台](../../implemented/bug-fix/2026-09-17-weflow-uia-restore-foreground.md) —— **无关但同源**。那是已退役 UIA 桥的"归还"实现，仍是同一类问题的前身，正文引用即可。
 - [桌面输入派发中心](../../proposed/architecture/2026-09-18-desktop-input-dispatch-center.md) —— **部分重叠**。"一个桌面只有一个前台/焦点/光标"是同一约束的另一面，未互链（它的方案已不推进）。
 
+## 后续（2026-10-08）：归还那一半由我们自己做主了
+
+操作者当天再次报告"有时候 cua 不恢复原始窗口焦点"。本篇把成因归给驱动档位与 Windows 焦点模型，并把它写成"上游的活"；现在**"归还"这一半被我们自己的代码接管**：[CUA 前台动作后由我们自己归还焦点](../../implemented/bug-fix/2026-10-08-cua-foreground-guard.md)——每个 `delivery_mode: "foreground"` 的调用前后各一次 Win32 `GetForegroundWindow` / `SetForegroundWindow`（常驻 PowerShell 里的 `capture`/`restore`），并且只在"前台确实被我们刚驱动的那个进程占着"时才还。
+
+对本篇结论的影响，逐条说清楚，不夸大：
+
+- §4 的三种焦点结果**依然成立**，驱动的自动归还仍是快路径；守卫只是它没还时的那一次兜底，所以"抢前台不可预测"从"用户可能被一直留下"降级为"最多多留几十毫秒，直到我们补上"。
+- §5 的**指针风险不受影响**：前台档仍会把指针搬到固定像素且不还原，守卫只还窗口焦点、不碰指针（误把光标拽回去比留着更糟，取舍见那篇的 Alternatives）。这一条仍然开着。
+- 升级到 cua-driver 0.33.x 之后的**重测（Acceptance criteria 3）仍未做**，而且仍值得做：那是上游的正解，守卫是兜底而不是替代。
+- Acceptance criteria 2 要的"写值→发送→读回 + 前台转换序列"探针仍未固化；本次固化的是守卫自己的只读探针 `scripts/cua-foreground-guard-probe.js`（只验拒绝路径，不发消息、不动窗口）。
+
 ## Alternatives considered
 
 - **只在写侧闭环笔记里就地改事实，不新开篇。** 最强理由：那篇就是归属篇，改一处比两处同步便宜。否决原因：本篇否掉的是**理由**而不是事实——那篇把"做不到零前台"归因给客户端，本篇归因给驱动的档位设计与 Windows 焦点模型。理由翻转必须新开一篇并互链，把旧篇的 `## Decision` 改写成反面是明令禁止的。

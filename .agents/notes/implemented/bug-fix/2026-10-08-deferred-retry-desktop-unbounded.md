@@ -1,0 +1,52 @@
+# Agent Note: 延迟补发按通道分层——小号无限重试，官方保留 8 次；陈旧通道的条目改道
+
+Status: implemented
+
+## Problem
+
+操作者的原话（2026-10-08）：**「为什么还是存在未自动发送消息呢 小号消息渠道不会被限制主动发送消息的(只有官方ilinkbot渠道才有限制) 请你修复」**。
+
+真值在日志与队列里，两条独立成因：
+
+1. **一个上限管两种通道。** [失败的回复自动重试](2026-09-18-deferred-reply-auto-retry.md) 给整个队列定了"单条最多 8 次、30s/1m/2m/5m 封顶，超过标记 `exhausted` 交人处理"。这个上限的出处是**官方通道**：它只能在对方消息打开的回复窗口里发，重试到窗口过期就必然失败。个人号没有窗口、随时能发，却继承了同一个上限。2026-10-08 的 CUA 栈日志里，10 条 09-30/10-02 的积压被逐条重试 8 次后 `givenUp=10`：
+   ```
+   [cyberboss] deferred retry failed sender=o9cq…@im.wechat count=10 requeued=0 givenUp=10:
+                WeFlow bridge request failed: WeChat main window was not found
+   ```
+   之后它们只能等对方开口，以"上轮有一条回复当时没能发出去，现在补上"的形态出现——正是操作者说的"没自动发送"。
+2. **条目会活得比它出生时的通道久。** 那 10 条的 `provider` 是 `weflow-uia`；而当天跑的是 CUA + 微信 DB 读库的部署，WeFlow UIA 桥根本不在（`WeFlow UIA bridge skipped`）。条目本身没写错，**路由过期了**——重试永远打在一个不存在的桥上。
+
+附带一处同类前提：`primeDeferredRepliesForSender`（"下一条入站时补发"那条快路径）要求入站带 `contextToken` 才肯补发——那是官方通道的前提；桌面通道的遗留内容因此只有在对方下次恰好带着 token 时才被带出去。
+
+## Decision
+
+1. **上限按条目分层**：`DeferredReplyRetryScheduler` 新增 `maxAttemptsFor(entry)`（缺省仍是原来的固定上限，行为不变）。`app.js` 的接线是：桌面 provider（`weflow-uia` / `wechat-cua` / `wechat-db`）→ `Infinity`，其余（官方 / 无 provider）→ 8。退避节奏不动（30s/1m/2m/5m 封顶）。
+2. **不能放弃的通道仍要出声**：新增 `onStillFailing(entry, attempts)`，在"capped 通道本该退休它"的那一次（第 8 次）为每条**只打一行**：`deferred reply still failing after 8 attempts id=… provider=… error=…`。没有这一行，一个连续宕机一小时的桌面通道在日志里和普通重试噪声长得一样（`exhausted` 对桌面条目再也不会出现，看门狗也没有任何东西盯着它）。
+3. **陈旧路由在发送时改道**：`deliverDeferredReplyBatch` 里，若条目的桌面 provider 在**本进程**里不是活通道，就改走活的那条；CUA 启用时 CUA 就是这条桌面的写侧（它与 UIA 桥驱动同一个窗口，两个一起跑只会互抢前台），否则仍是 WeFlow 桥。每个条目只打一次 `deferred reply re-routed`。
+4. **快路径不再要求 contextToken**：`primeDeferredRepliesForSender` 只要求 accountId + senderId；桌面遗留内容不再看官方通道的脸色。
+5. **形态保持一致**：桌面批次继续用 `formatDeferredRepliesForRetry`（只拼正文，不带官方通道的"没能发出去 / ===== 上轮对话遗留内容 =====" 包装，见 [小号通道取消发送限制](../feature/2026-09-30-weixin-xiaohao-no-send-limits.md)）。
+
+## Verification
+
+- **离线（新增）**：`test/deferred-reply-retry-policy.test.js` 8 例全绿——小号条目连失 16 次仍每次回队、`exhausted` 不出现、`onGiveUp` 不被调用、`onStillFailing` 恰好一次；官方条目仍在第 8 次退休并留在队列里；**同一批里两种条目各按自己的上限处理**；`weflow-uia` 条目在 CUA 部署下改道 `wechat-cua`（且保留 talker 路由字段）；CUA 未启用时桥仍是桌面写侧；不带 token 的遗留内容会被 prime 出来；桌面批次不带官方包装。
+- **反证**：把 `maxAttemptsFor` 换回固定上限，第一条测试立刻红（桌面条目在 8 次后 `givenUp`）。
+- **既有回归**：`test/stream-delivery.test.js`（含"deterministic 失败才延迟、不确定绝不延迟"的正反例）、`test/deferred-reply-format.test.js`、`test/pending-inbound-store.test.js`、调度器自带自测（`node src/core/deferred-reply-retry-scheduler.js`）全绿；`npm run check` 与 `npm run verify-notes` 通过。
+- **成因的原始证据**：`~/.cyberboss/cyberboss.service.20261008-092523.err.log`（CUA 栈）里的 `givenUp=10` 那一段；队列快照 `deferred-system-replies.json.bak-loop-2026-10-08T08-46-36-037Z`。
+
+## Alternatives considered
+
+- **只修改道、保留统一 8 次上限**：最强理由是改动面最小、重试噪声有界，而且"陈旧路由"才是那 10 条的**直接**死因。否决原因是操作者要的是"这条通道不该压着不发"，而统一上限意味着桌面通道在对方沉默、桌面被占用、驱动半死这些**都可恢复**的情形下仍会把回复退休掉；上限的来源本来就不属于它。
+- **两条通道都无限重试**：最强理由是一条规则、调度器完全不需要知道通道是什么。否决原因是官方通道的失败是**确定性**的（回复窗口随对方消息生灭，token 过期就 `ret=-2`），无限重试只会每 5 分钟制造一次没有胜算的噪声。
+- **无限重试但退避固定 30 秒（更快自愈）**：最强理由是通道恢复后最多等 30 秒就补发。否决原因是单条目一天 2880 次尝试，而它失败的原因（桥没起、桌面被占、驱动半死）不会因为被问得更勤而更快好；5 分钟封顶是原设计已经量过的折中。
+- **在启动/加载时改写队列，把陈旧 provider 直接改掉**：最强理由是队列随后就反映现实，不需要每次发送都判一次。否决原因是那会**丢掉"这条是替哪条通道写的"这个事实**，而且方向不可逆：部署切回桥时已被改写的条目就再也回不去了。发送时判定是可逆的。
+- **直接丢掉出生通道已消失的条目**：最强理由是队列因此不会留垃圾、也不会重复尝试注定失败的发送。否决原因正是操作者抱怨的那件事——静默丢一条已经写好的回复。
+- **让看门狗盯 `exhausted` 而不是加 `onStillFailing`**：最强理由是"可见性归可见性"，失败交给既有的心跳巡检，调度器保持哑。否决原因是桌面条目此后永远不会 `exhausted`，看门狗要盯的话得先在心跳里理解"每通道上限"这条新语义；一行只在跨过第 8 次时打印的日志更便宜、也更容易被 grep。
+
+## Consequences
+
+- 收益：小号通道上"写好了却没发出去"不再以 8 次为终点；陈旧路由不再把回复打在退役的桥上；遗留内容不再取决于对方下一条消息是否带 token。
+- 收益：不看日志也知道它还在试——第 8 次那行 `still failing` 是"这已经不是小毛病"的信号，且每条只出现一次。
+- 代价：桌面通道长期不可用时会**每 5 分钟一条**失败日志（这是明确选定的代价；操作者要的是"不要停"，不是"安静"）。
+- 代价：桌面条目的 `attemptCount` 无上界增长，队列也不会自清理——一条真的发不出去的回复会一直躺在 `deferred-system-replies.json` 里等人处理；`exhausted` 不再标记它。
+- 代价：调度器多了一个按条目的策略回调与一个 `Set`（记录已出声的 id），`maxAttemptsFor` 的语义与 `maxAttempts` 并存，接线处必须给对（缺省仍是固定上限，所以漏接线只会退回旧行为，不会静默无限重试）。
+- 边界：改道只在**本进程**的活通道之间发生；两个桌面写侧同时启用时以 CUA 为准（它们驱动同一个窗口）。将来的第三条桌面通道必须同时加进 `isDesktopProvider` 与 `isDesktopSendChannelLive`，否则会退回"打在已退役通道上"的老毛病。
