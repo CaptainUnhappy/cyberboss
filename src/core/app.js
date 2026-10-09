@@ -3843,7 +3843,14 @@ class CyberbossApp {
     let resolvedSenderId = requestedSenderId;
     let contextToken = knownContextTokens[resolvedSenderId] || "";
     const liveUserIds = Object.keys(knownContextTokens).filter((userId) => normalizeCommandArgument(userId));
-    if (!contextToken && liveUserIds.length === 1) {
+    // A trigger that names its own desktop route is addressed by chat NAME, which by
+    // construction has no iLink context token - so the "no token, one live user"
+    // fallback would rewrite that name into the official bot user and quietly move the
+    // wake-up to the channel that cannot deliver it (and to a different binding than
+    // the conversation it is meant to continue). The route is the deliberate address
+    // here; only an unrouted trigger may be remapped.
+    const hasOwnDesktopRoute = isDesktopProvider(normalizeCommandArgument(message?.provider));
+    if (!contextToken && liveUserIds.length === 1 && !hasOwnDesktopRoute) {
       resolvedSenderId = liveUserIds[0];
       contextToken = knownContextTokens[resolvedSenderId];
       console.warn(

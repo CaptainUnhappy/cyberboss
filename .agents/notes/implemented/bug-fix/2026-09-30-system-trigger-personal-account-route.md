@@ -14,19 +14,22 @@ Status: implemented
 
 1. **队列条目可以携带自己的投递路由**：`SystemMessageQueueStore.normalizeSystemMessage` 白名单增加可选 `chatId` / `provider`。两者都为空时**不写这两个键**，所以旧队列文件与旧写入方的行为逐字节不变。
 2. **dispatcher 透传而不是自行决定**：`SystemMessageDispatcher.buildPreparedMessage` 用条目上的 `chatId` / `provider`，缺省回落 `senderId` / `"system"`。
-3. **check-in 的路由来自配置且必须显式**：`resolveCheckinReplyRoute`（`src/app/system-checkin-poller.js`）读 `CYBERBOSS_CHECKIN_CHAT`，只接受 `weflow:` 前缀并把 provider 推导为 `weflow-uia`；给了非 `weflow:` 的值就**启动即报错**，不静默回落到那条发不出去的通道。`.env` 现配 `CYBERBOSS_CHECKIN_CHAT=weflow:wxid_ubo0cy5xh4px22` 与 `CYBERBOSS_CHECKIN_WORKSPACE=D:\Projects\cyberboss\user\cyberboss`。
-4. **路由挂在 `chatId`/`provider` 上，`senderId` 不动**。senderId 仍是官方用户 ⇒ binding 键与 token 解析语义不变；`dispatchSystemMessage` 的"无 token 就重映射到唯一在线用户"分支只改 `senderId`，因此不再需要给那个分支加守卫（这是落地时相对提案的简化）。
-5. **两件事一次解决**：会话键来自 `chatId` ⇒ 触发复用用户窗口会话（有上下文）；reply target 带 `provider=weflow-uia` + `weflowContact/weflowTalker` ⇒ 经个人号桥发出，没有回复窗口。
+3. **check-in 的路由来自配置且必须显式**：`resolveCheckinReplyRoute`（`src/app/system-checkin-poller.js`）读 `CYBERBOSS_CHECKIN_CHAT`，只接受 `weflow:<聊天名>` 并同时从后缀取出身份（`senderId = 聊天名`）；形状不对就**启动即报错**，不静默回落到发不出去的通道。`.env` 现配 `CYBERBOSS_CHECKIN_CHAT=weflow:柳毓琳` 与 `CYBERBOSS_CHECKIN_WORKSPACE=D:\Projects\cyberboss\user\cyberboss`。
+4. **写侧跟随本进程真正在跑的那一个**：`CYBERBOSS_ENABLE_WECHAT_CUA=true` ⇒ `provider: "wechat-cua"`，否则 `weflow-uia`。写侧不能靠记忆：2026-10-08 实测十条第 `weflow-uia` 遗留回复在桥已退役的部署上各重试八次（`WeChat main window was not found`）后耗尽。
+5. **身份 = 聊天名（display name），不是 wxid**：桌面读侧（wechat-cua / weflow-uia / wechat-db）的会话行只有显示名，`resolveLocalInboxIdentity`（`src/core/inbound-turn.js:620`）也把显示名当作 `senderId`。所以 trigger 的 `senderId` 取 `weflow:` 的后缀 ⇒ binding 与用户当前会话一致，会话键 `weflow:<聊天名>` 直接命中它。
+6. **带路由的 trigger 不参与"无 token 就重映射到唯一在线用户"**：那个分支只改 `senderId`，会把 `柳毓琳` 改写成官方 openid，绑定与身份一起漂走（10-09 实测：不关的话 trigger 落到另一个 binding，开一个没有上下文的旁路会话）。无路由的 trigger 行为不变。
 
 ## Verification
 
-- 单测：`node --test test/system-inbound.test.js` → 新增 4 例全绿（队列路由落盘 + 缺省不带键 / dispatcher 透传与回落 / `dispatchSystemMessage` 端到端保持路由 / `resolveCheckinReplyRoute` 校验）。同文件 1 例既存失败 `quoted attachments retain their origin and reference through persistence`：把测试文件回退到 `HEAD` 版本同样失败，与本次改动无关。`npm run check` 绿。
-- 真机（重启后 bot PID 6788，日志 `cyberboss.service.20260930-174615.out.log`）：
-  - `checkin reply route weflow:wxid_ubo0cy5xh4px22 provider=weflow-uia`（启动即确认路由生效，且 workspace 已是被钉住的 `user/cyberboss`，不再是 `user/Unhappy`）
-  - `checkin queued id=2926637c-2465-4c57-8a66-ff94f61d311e`
-  - `dsh-acp resumed session d6a60ead-a7f4-4146-9570-9a4ca2c1848f for window weflow:wxid_ubo0cy5xh4px22` ⇒ **复用了用户窗口会话**（缺口 2 消除）
-  - 账本 `2026-09-30T09:48:33.039Z status=verified localId=422 expectedDirection=outgoing`，紧跟 `WeFlow echo consumed direction=outgoing localId=422` ⇒ **经个人号桥真实送达**（缺口 1 消除）
-  - `deferred-system-replies.json` 全程 `{"replies":[]}`：没有 `ret=-2`、没有待补发
+- 单测：`node --test test/system-inbound.test.js` → 新增用例全绿（队列路由落盘 + 缺省不带键 / dispatcher 透传与回落 / 路由 trigger 与无路由 trigger 在 `dispatchSystemMessage` 里的分流 / `resolveCheckinReplyRoute` 的三条校验）。同文件两例既存失败（`quoted attachments retain their origin and reference through persistence`、`shared-content-only inbound turns enter the 15-second inactivity queue`）：前者在 `HEAD` 版本上同样失败，后者在把 `src/core/app.js` 暂存回 `HEAD` 后同样失败，都与本次改动无关。`npm run check` 绿。
+- 真机第一轮（weflow-uia 时代，bot PID 6788，日志 `cyberboss.service.20260930-174615.out.log`）：
+  - `checkin reply route weflow:wxid_ubo0cy5xh4px22 provider=weflow-uia`
+  - `dsh-acp resumed session d6a60ead-… for window weflow:wxid_ubo0cy5xh4px22`；账本 `2026-09-30T09:48:33.039Z status=verified localId=422`；`deferred-system-replies.json` 全程空
+- 真机第二轮（CUA 时代，2026-10-09 重新打开开关后，bot PID 4428，日志 `cyberboss.service.20261009-194940.out.log`）：
+  - `checkin poller ready user=柳毓琳 workspace=D:\Projects\cyberboss\user\cyberboss`
+  - `checkin reply route weflow:柳毓琳 provider=wechat-cua`；`checkin queued id=a6a59dd1-…`
+  - `dsh-acp resumed session 4a932c84-33a8-4267-9c1c-ede8268ae781 for window weflow:柳毓琳` ⇒ 复用用户当前会话
+  - `cua send slow chat=柳毓琳 totalMs=9726 open:0ms type:9600ms send:9726ms` + `deferred retry delivered sender=柳毓琳 count=1` + `wechat-db inbox delivered talker=wxid_ubo0cy5xh4px22 localId=185 direction=outgoing` ⇒ 真的落进用户窗口
 
 ## Alternatives considered
 

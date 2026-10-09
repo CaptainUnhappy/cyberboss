@@ -13,8 +13,8 @@ async function runSystemCheckinPoller(config) {
   const queue = new SystemMessageQueueStore({ filePath: config.systemMessageQueueFile });
   const checkinConfigStore = new CheckinConfigStore({ filePath: config.checkinConfigFile });
   const sessionStore = new SessionStore({ filePath: config.sessionsFile });
-  const target = resolvePollerTarget({ config, account, sessionStore });
   const replyRoute = resolveCheckinReplyRoute();
+  const target = resolvePollerTarget({ config, account, sessionStore, senderId: replyRoute.senderId });
   const defaultRange = resolveDefaultCheckinRange();
   let currentRange = checkinConfigStore.getRange(defaultRange);
 
@@ -22,7 +22,8 @@ async function runSystemCheckinPoller(config) {
   // Without a route a check-in can only go out over the official bot channel, whose
   // reply window is opened by an inbound message — so a wake-up during a silent
   // stretch is composed, refused (`ret=-2 prepare failed`) and parked in the
-  // deferred queue. With a route it goes out over the personal-account bridge.
+  // deferred queue. With a route it goes out over whichever desktop writer this
+  // deployment actually runs (CUA today, the WeFlow UIA bridge before it).
   console.log(
     `[cyberboss] checkin reply route ${replyRoute.chatId || "(official bot channel)"}`
     + ` provider=${replyRoute.provider || "system"}`
@@ -55,8 +56,14 @@ async function runSystemCheckinPoller(config) {
   }
 }
 
-function resolvePollerTarget({ config, account, sessionStore }) {
-  const senderId = resolvePreferredSenderId({
+function resolvePollerTarget({ config, account, sessionStore, senderId: routedSenderId = "" }) {
+  // A configured chat route IS the identity on this deployment: the desktop readers
+  // (wechat-cua / weflow-uia) address conversations by display name, and
+  // `resolveLocalInboxIdentity` uses that same name as the message's `senderId`. Using
+  // anything else here would put the wake-up under a different binding than the live
+  // conversation, so it would open a context-free side session instead of continuing
+  // the chat it is supposed to continue.
+  const senderId = normalizeText(routedSenderId) || resolvePreferredSenderId({
     config,
     accountId: account.accountId,
     explicitUser: process.env.CYBERBOSS_CHECKIN_USER_ID || "",
@@ -90,11 +97,18 @@ function pickRandomDelayMs(minIntervalMs, maxIntervalMs) {
 /**
  * Where a check-in's message is delivered.
  *
- * `CYBERBOSS_CHECKIN_CHAT` is a personal-account chat route (`weflow:<talker>`, the
- * same shape the WeFlow inbox puts on an inbound turn). It buys two things at once:
- * the trigger is sent over the UIA bridge, which needs no reply window, and its
- * conversation key becomes that chat, so the wake-up continues the user's own
- * session instead of opening a context-free side session.
+ * `CYBERBOSS_CHECKIN_CHAT` names a desktop chat (`weflow:<name>`, the shape
+ * `resolveLocalInboxIdentity` gives every locally-read conversation). It buys three
+ * things at once: the trigger leaves over the desktop writer, which needs no reply
+ * window; the chat name becomes the trigger's `senderId`, so it shares the live
+ * conversation's binding; and the conversation key becomes that chat, so the wake-up
+ * continues the user's own session instead of opening a context-free side session.
+ *
+ * The writer is chosen from what this process actually runs — `wechat-cua` on the
+ * RDP-free path, `weflow-uia` while the bridge is the writer — because they drive the
+ * same window and only one of them exists at a time. Naming the retired one is how a
+ * check-in ends up "sent" into nothing (measured 2026-10-08: ten `weflow-uia` replies
+ * were retried eight times each on a deployment whose bridge no longer runs).
  *
  * Unset keeps the historical behaviour (official bot channel, `chatId = senderId`).
  * A value that is not a `weflow:` route is refused at startup rather than silently
@@ -103,15 +117,28 @@ function pickRandomDelayMs(minIntervalMs, maxIntervalMs) {
 function resolveCheckinReplyRoute(env = process.env) {
   const chatId = normalizeText(env?.CYBERBOSS_CHECKIN_CHAT);
   if (!chatId) {
-    return { chatId: "", provider: "" };
+    return { chatId: "", provider: "", senderId: "" };
   }
   if (!chatId.startsWith("weflow:")) {
     throw new Error(
-      `CYBERBOSS_CHECKIN_CHAT must be a personal-account route like weflow:wxid_xxx `
+      `CYBERBOSS_CHECKIN_CHAT must be a desktop chat route like weflow:柳毓琳 `
       + `(got: ${chatId}). Leave it unset to keep using the official bot channel.`
     );
   }
-  return { chatId, provider: "weflow-uia" };
+  const senderId = normalizeText(chatId.slice("weflow:".length));
+  if (!senderId) {
+    throw new Error(`CYBERBOSS_CHECKIN_CHAT is missing the chat name: ${chatId}`);
+  }
+  return {
+    chatId,
+    senderId,
+    provider: readBool(env?.CYBERBOSS_ENABLE_WECHAT_CUA) ? "wechat-cua" : "weflow-uia",
+  };
+}
+
+function readBool(value) {
+  const normalized = normalizeText(value).toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes" || normalized === "on";
 }
 
 function normalizeText(value) {

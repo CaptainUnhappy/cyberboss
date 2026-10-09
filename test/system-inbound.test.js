@@ -1281,11 +1281,20 @@ test("a routed system trigger reaches the turn with its route intact", async () 
   assert.equal(captured.prepared.chatId, "weflow:wxid-chat");
 });
 
-test("the check-in reply route only accepts a personal-account chat", () => {
-  assert.deepEqual(resolveCheckinReplyRoute({}), { chatId: "", provider: "" });
+test("the check-in reply route only accepts a desktop chat and names the live writer", () => {
+  assert.deepEqual(resolveCheckinReplyRoute({}), { chatId: "", provider: "", senderId: "" });
   assert.deepEqual(
-    resolveCheckinReplyRoute({ CYBERBOSS_CHECKIN_CHAT: " weflow:wxid-chat " }),
-    { chatId: "weflow:wxid-chat", provider: "weflow-uia" },
+    resolveCheckinReplyRoute({ CYBERBOSS_CHECKIN_CHAT: " weflow:柳毓琳 " }),
+    { chatId: "weflow:柳毓琳", senderId: "柳毓琳", provider: "weflow-uia" },
+  );
+  // The RDP-free deployment writes through Cua; naming the retired bridge there sends
+  // the message into nothing, so the writer follows what this process actually runs.
+  assert.deepEqual(
+    resolveCheckinReplyRoute({
+      CYBERBOSS_CHECKIN_CHAT: "weflow:柳毓琳",
+      CYBERBOSS_ENABLE_WECHAT_CUA: "true",
+    }),
+    { chatId: "weflow:柳毓琳", senderId: "柳毓琳", provider: "wechat-cua" },
   );
   // A route that cannot leave the official channel is refused instead of silently
   // falling back to the channel that needs a reply window.
@@ -1293,4 +1302,91 @@ test("the check-in reply route only accepts a personal-account chat", () => {
     () => resolveCheckinReplyRoute({ CYBERBOSS_CHECKIN_CHAT: "o9cq@im.wechat" }),
     /weflow:/,
   );
+  assert.throws(
+    () => resolveCheckinReplyRoute({ CYBERBOSS_CHECKIN_CHAT: "weflow:" }),
+    /missing the chat name/,
+  );
 });
+
+test("a routed system trigger keeps its chat name instead of the ClawBot remap", async () => {
+  let captured = null;
+  const dispatcher = new SystemMessageDispatcher({
+    queueStore: null,
+    config: { workspaceId: "default" },
+    accountId: "account-1",
+  });
+  const dispatched = await CyberbossApp.prototype.dispatchSystemMessage.call({
+    channelAdapter: {
+      getKnownContextTokens() {
+        return { "o9cq803f@im.wechat": "ctx-1" };
+      },
+    },
+    systemMessageDispatcher: dispatcher,
+    runtimeAdapter: {
+      getSessionStore() {
+        return { buildBindingKey: () => "binding-1" };
+      },
+    },
+    isTurnDispatchBlocked() {
+      return false;
+    },
+    async dispatchPreparedTurn(payload) {
+      captured = payload;
+      return true;
+    },
+  }, {
+    id: "checkin-1",
+    accountId: "account-1",
+    senderId: "柳毓琳",
+    chatId: "weflow:柳毓琳",
+    provider: "wechat-cua",
+    workspaceRoot: "/workspace",
+    text: "check-in",
+    createdAt: "2026-10-09T12:00:00.000Z",
+  });
+
+  assert.equal(dispatched, true);
+  assert.equal(captured.prepared.senderId, "柳毓琳");
+  assert.equal(captured.prepared.chatId, "weflow:柳毓琳");
+  assert.equal(captured.prepared.provider, "wechat-cua");
+});
+
+test("an unrouted system trigger still falls back to the only live ClawBot user", async () => {
+  let captured = null;
+  const dispatcher = new SystemMessageDispatcher({
+    queueStore: null,
+    config: { workspaceId: "default" },
+    accountId: "account-1",
+  });
+  await CyberbossApp.prototype.dispatchSystemMessage.call({
+    channelAdapter: {
+      getKnownContextTokens() {
+        return { "o9cq803f@im.wechat": "ctx-1" };
+      },
+    },
+    systemMessageDispatcher: dispatcher,
+    runtimeAdapter: {
+      getSessionStore() {
+        return { buildBindingKey: () => "binding-1" };
+      },
+    },
+    isTurnDispatchBlocked() {
+      return false;
+    },
+    async dispatchPreparedTurn(payload) {
+      captured = payload;
+      return true;
+    },
+  }, {
+    id: "reminder-1",
+    accountId: "account-1",
+    senderId: "someone-else",
+    workspaceRoot: "/workspace",
+    text: "reminder",
+    createdAt: "2026-10-09T12:00:00.000Z",
+  });
+
+  assert.equal(captured.prepared.senderId, "o9cq803f@im.wechat");
+  assert.equal(captured.prepared.provider, "system");
+});
+
