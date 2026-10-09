@@ -50,13 +50,25 @@ Status: implemented
 
 **已知缺口**：只改了**正在跑的** wechat-db 栈。旧 WeFlow/UIA 栈的自发行归因在 `src/core/app.js:1402`（`origin: "self_manual"`），同一缺陷在那儿仍然存在；那套栈当前没在跑，改它要连带改它 4500 行的入站测试，留作后续（需要时按同一判据加闸门）。
 
-## Open: 把验证/通知的目标移到"自己"的会话（未落地）
+## 验证/通知的目标：机器人账号自己的同号会话（2026-10-09 落地）
 
-用户当天要求把重启验证/通知改成发到机器人账号自己的会话。真机探测（16:37）证明**写侧和读侧都通**：桥 `/api/send` 用 `contact=Ally, talker=wxid_ty69l7hjiqt012` 投递成功，WeFlow 读取器与 db 读取器都把它读成该 talker 的第 1 行（`isSend=1`、`displayName "Ally"`）。
+用户两次要求把重启验证/通知发到**机器人账号自己的会话**，而不是他的大号对话（第一次 2026-10-08，第二次 2026-10-09 —— 那次是因为我把传输从退役的 8776 桥搬到 CUA 时**只改了"怎么发"、没改"发给谁"**，`repair-verify.js` 仍硬读 `CYBERBOSS_WEFLOW_INBOX_CHAT`，于是又往大号刷了一遍）。
 
-**但这条路被一个未证明的前提挡住**：自聊里的行 `senderId == talker == 账号自己`，而 `self_manual` 机制依赖"账本不认领的发出行 = 人工输入"。机器人在自聊里的**回复**具有同样的形状；一旦账本归因失败，回复就会被当成新的人工输入 → 自己回自己，也就是今天这个循环的放大版。改目标之前必须先拿到"自聊里账本能认领自己的发出行"的证据。
+**Decision**：目标改为独立配置，并把本机的默认意图写清：
 
-另外，`CYBERBOSS_WECHAT_DB_INBOX_CHATS` 目前不含自聊（`wxid_ubo0cy5xh4px22,filehelper,wxid_s3178hwvzsl922`），所以那条探针行从未被入站；改成自聊目标必须同时把它加进入站名单 —— 也就是把上面的风险正式带进来。
+```sh
+CYBERBOSS_REPAIR_VERIFY_CHAT=wxid_ty69l7hjiqt012   # 当前登录账号（Ally）自己的会话
+CYBERBOSS_REPAIR_VERIFY_DISPLAY_NAME=Ally
+CYBERBOSS_REPAIR_VERIFY_CUA_LABEL=Ally             # CUA 按标签开会话
+```
+
+`scripts/repair-verify.js` 读这两个键，缺省回落到 `CYBERBOSS_WEFLOW_INBOX_CHAT/_DISPLAY_NAME`（没设这两键的部署行为不变）；`scripts/repair-dispatch.js` 里给维修工的契约文字同步改成"发到机器人账号自己的同号会话，不要再发到大号"。
+
+**真机验证（2026-10-09 18:01）**：`node scripts/repair-verify.js --force` → `exit=0`，报告 `{ok:true, transport:"wechat-cua", talker:"wxid_ty69l7hjiqt012", contact:"Ally"}`；自聊里依次出现 `localId 2` 触发、`3` 处理中、`4` 回复（`服务重启验证收到，一切正常。REPAIR_OK_…`）；**大号会话最新两行仍是 181/182（本次未触碰）**。
+
+**为什么当初标注的风险这次可以接受**：自聊里 `senderId == talker == 账号自己`，账本归因确实比普通会话弱；但 ① 触发本身**不写账本**（`shared-account-send` 保持"账本不认领的发出行"语义），机器人仍按同号人工输入回答；② 机器人的回复由通道适配器写账本（talker 保持 wxid），并且有 15 分钟的同文本归因兜底；③ 真正防重放的是这次事故修的两道闸门（6h 老化清扫 + `isStaleSelfManual`），而不是目标会话的选择。**代价**：`CYBERBOSS_WECHAT_DB_INBOX_CHATS` 必须包含自聊（`wxid_ty69l7hjiqt012`），也就是说用户在这个会话里手打的字会被机器人当作指令回答 —— 这正是"同号"自检想要的，但要知道它现在是这个语义。
+
+**未做**：看门狗重启通知的目标键（`CYBERBOSS_WATCHDOG_NOTIFY_CHAT/_DISPLAY_NAME`）已改指自聊，但那条通道的"已送达"判据仍绑数字行号，CUA 下会留 `uncertain_pending`（见 [自检工具迁到 CUA 传输](../process/2026-10-09-self-check-tools-move-to-cua-transport.md)）。
 
 ## Alternatives considered
 

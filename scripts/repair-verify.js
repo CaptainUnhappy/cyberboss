@@ -162,13 +162,31 @@ async function main() {
   // The bridge only exists on deployments that still run the WeFlow/UIA stack; the
   // wechat-db/CUA cutover retired it (nothing listens on 8776). `sendAccountText`
   // picks CUA when this deployment has it enabled, bridge otherwise, and returns the
-  // same receipt either way. See `.agents/notes/proposed/process/2026-10-09-self-check-tools-move-to-cua-transport.md`.
+  // same receipt either way. See `.agents/notes/implemented/process/2026-10-09-self-check-tools-move-to-cua-transport.md`.
   const sendConfig = loadSendConfig();
   const bridgeBaseUrl = String(process.env.CYBERBOSS_WEFLOW_BRIDGE_BASE_URL || "").trim().replace(/\/+$/, "");
   const weflowBaseUrl = normalizeBaseUrl(process.env.CYBERBOSS_WEFLOW_BASE_URL, "CYBERBOSS_WEFLOW_BASE_URL");
   const token = requiredEnv("CYBERBOSS_WEFLOW_TOKEN");
-  const talker = requiredEnv("CYBERBOSS_WEFLOW_INBOX_CHAT");
-  const contact = requiredEnv("CYBERBOSS_WEFLOW_INBOX_DISPLAY_NAME");
+  // Where the verification round trip lands.
+  //
+  // It used to be hard-wired to the main inbox chat (`CYBERBOSS_WEFLOW_INBOX_CHAT`), so
+  // every drill put a "[test] 服务已重启完成…" notice in front of the operator's own
+  // conversation - noise the operator rejected twice (2026-10-08 and again 2026-10-09,
+  // after this script's transport moved to CUA and kept the old target). The target is
+  // now its own configuration with the operator's own account as the default intent:
+  // on this machine the logged-in account is Ally, so the drill talks to Ally's
+  // same-account conversation (`wxid_ty69l7hjiqt012`, label "Ally").
+  //
+  // The inbox keys stay as the fallback so a deployment that never sets these two keeps
+  // its previous behaviour.
+  const talker = String(
+    process.env.CYBERBOSS_REPAIR_VERIFY_CHAT || process.env.CYBERBOSS_WEFLOW_INBOX_CHAT || ""
+  ).trim();
+  const contact = String(
+    process.env.CYBERBOSS_REPAIR_VERIFY_DISPLAY_NAME || process.env.CYBERBOSS_WEFLOW_INBOX_DISPLAY_NAME || ""
+  ).trim();
+  if (!talker) throw new Error("CYBERBOSS_REPAIR_VERIFY_CHAT (or CYBERBOSS_WEFLOW_INBOX_CHAT) is required");
+  if (!contact) throw new Error("CYBERBOSS_REPAIR_VERIFY_DISPLAY_NAME (or CYBERBOSS_WEFLOW_INBOX_DISPLAY_NAME) is required");
 
   const runId = `${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}-${crypto.randomBytes(3).toString("hex")}`;
   const marker = `REPAIR_OK_${runId}`;
