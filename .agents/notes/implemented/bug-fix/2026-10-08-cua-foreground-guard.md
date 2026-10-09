@@ -38,14 +38,13 @@ CUA 写侧有四类动作必须真的占用前台：切到没打开的会话（�
 操作者反馈"发完消息后短时间还是占用窗口和焦点，没有还原"。查下去发现三件事，前两件是真缺陷：
 
 1. **PowerShell helper 里每一条 `restore` 都抛异常。** `GetWindowThreadProcessId` 的 `out uint` 参数被传了 `[IntPtr]::Zero`，PowerShell 直接抛 `参数"2"应为 System.Management.Automation.PSReference，请使用 [ref]`。异常被 helper 的 catch 兜住 → 回 `ok:false` → 门面按设计**降级 60 秒**（这期间 `begin()` 也返回 null，等于守卫整个关掉），然后循环：能用的时候捕获成功、一归还就又降级。生产日志里唯一痕迹是那行 `cua foreground guard degraded (参数"2"应为 …PSReference…)`。修法：`$foregroundThread = [uint32]0; [void][…]::GetWindowThreadProcessId($foreground, [ref]$foregroundThread)`。
-2. **探针只验了闸门，没验动作。** 原探针只跑 `already` / `not-ours` / `gone` 三条"不动作"的分支——它们都在真正 `SetForegroundWindow` **之前**返回，所以整条归还路径一次都没被执行过，闸门全绿而动作是坏的。现在第 4 项由探针自己制造：spawn 一个 PowerShell 建一个一次性 WinForms 窗口，把"用户窗口"作为目标、当前前台作为属主，让守卫真的执行一次 `SetForegroundWindow`；随后再把用户窗口还回去，并断言 `stats().restored === 2`。
-3. **归还动作还受 Windows UIPI 限制**（这条不是缺陷，是边界）：当前前台如果是**提权**窗口，非提权的 helper `AttachThreadInput` 直接返回 false（实测 `attachedForeground=false setOk=false`），任何方式都换不回前台。探针因此把"前台不可附着"识别为**测量无效**（`SKIPPED: … Bring a NON-elevated window to the front and re-run`），而不是判守卫失败——与 `cua-wechat-foreground-live.js` 的"停放窗口从未失去前台就拒绝下结论"是同一条纪律。
+2. **`AttachThreadInput` 拿到的是 pid，不是 thread id**（这一条才是主因）。`GetWindowThreadProcessId` 的**返回值是线程 id**，写进 out 参数的是**进程 id**；第一版把 out 参数当线程 id 用，于是 `AttachThreadInput($current, 12888, $true)` 拿一个 pid 当线程去附着，稳定失败（Win32 错误 87 / `ERROR_INVALID_PARAMETER`），`attachedForeground=false` → `SetForegroundWindow` 被前台锁拒绝 → **每一条归还都被静默拒绝**（`restored=false reason=refused`，只落在 `stats().leftAlone` 里，日志一行都没有）。修法：`$foregroundThread = [Win]::GetWindowThreadProcessId($foreground, [ref]$pidOut)`，target 同理。修完后真机探针 9/9 全 PASS，包括两次真实的 `SetForegroundWindow`（`attachedForeground=true setOk=true restored=true`，前台从`1838028` → 一次性窗口 → 再回`1838028`，`stats().restored=2`）。
+   （顺带验过一条不需要的假设：给该线程造一个隐藏窗口以"建消息队列"**不是**必要条件 —— 去掉它探针同样全绿，所以脚本里没有这段。）
+3. **探针只验了闸门，没验动作。** 原探针只跑 `already` / `not-ours` / `gone` 三条"不动作"的分支——它们都在真正 `SetForegroundWindow` **之前**返回，所以整条归还路径一次都没被执行过，闸门全绿而动作是坏的。现在第 4 项由探针自己制造：spawn 一个 PowerShell 建一个一次性 WinForms 窗口，把"用户窗口"作为目标、当前前台作为属主，让守卫真的执行一次 `SetForegroundWindow`；随后再把用户窗口还回去，并断言 `stats().restored === 2`。前台若确实不可附着（提权窗口，UIPI），探针把结论标成 `SKIPPED … Bring a NON-elevated window to the front and re-run`（测量无效，不判守卫失败）。
 
 同一批还做了一处加固：挂载判据从"只看 `delivery_mode === \"foreground\"`"改成**按工具**（`FOCUS_CAPABLE_TOOLS`：click / type_text / press_key / set_value / hotkey / clipboard_write / bring_to_front / scroll / drag）。理由是驱动对"后台"投递是尽力而为，失败时**会自己爬上前台档**（2026-10-06 实测 5 轮后台里 2 轮出现 ~130ms 激活、1 轮抢走不还），那种升级当时完全没被包住。
 
-`stats().lastAnswer` 现在保留 helper 的整份回答（`setOk` / `lastError` / `attachedForeground` / 两个 thread id），"为什么没还"不再需要靠猜。
-
-**仍未验证**：本机桌面当时的前台是一个提权控制台，探针无法构造出有效的归还测量。带一个**非提权**窗口到前台后重跑探针即可补齐这一格（`node scripts/cua-foreground-guard-probe.js`）。
+`stats().lastAnswer` 现在保留 helper 的整份回答（`setOk` / `lastError` / `attachedForeground` / `attachedTarget` / 两个 thread id），"为什么没还"不再需要靠猜。
 
 ## Alternatives considered
 
