@@ -15,7 +15,7 @@ Status: implemented
 - `reconcileWithLedger` 的"迟到的已认证回声"判据（`isLateVerifiedLedgerProof`）要求 ledger 里的 id 非空且为数字，**CUA 的 echo 永远补不上**那条不确定回执；
 - 账本自身也把 CUA 的 id 丢掉，于是"按 id 精确匹配"这条最强的回声归因对桌面通道等于不存在。
 
-这不是新问题：另一条线在 [自检工具迁到 CUA 传输](../../proposed/process/2026-10-09-self-check-tools-move-to-cua-transport.md) 里也记了同一件事（"CUA 不返回数字 localId（它返回一个哈希）"），并指出**重启通知**的送达判据绑死在数字行号上（`dispatchRestartNotification` 要求正数 `localId`、看门狗侧 `localId -match '^[1-9]\d*$'`）——那条通道的契约本篇**不动**（见 Consequences）。
+这不是新问题：另一条线在 [自检工具迁到 CUA 传输](../process/2026-10-09-self-check-tools-move-to-cua-transport.md) 里也记了同一件事（"CUA 不返回数字 localId（它返回一个哈希）"），并指出**重启通知**的送达判据绑死在数字行号上（`dispatchRestartNotification` 要求正数 `localId`、看门狗侧 `localId -match '^[1-9]\d*$'`）——那条通道的契约本篇**不动**（见 Consequences）。
 
 ## Decision
 
@@ -47,4 +47,4 @@ Status: implemented
 - 收益：边界只有一处实现（新模块），三个模块不再各留一份"只认数字"的副本。
 - 代价：local id 的类型从"数字字符串"变成"数字或短 token"，凡是要**比较大小**的读者必须自己说明前提（金丝雀的行号顺序判据仍走各自的 `normalizeLocalId`，对哈希 id 返回空 = 维持旧行为，不会误判）。
 - 边界：不透明形态被限制在 64 字符、`[A-Za-z0-9_-]`；将来若有通道回 base64/带 `:` 的 id，必须显式扩展这个模式，否则会被静默清空（与今天同样的失败形态）。
-- 边界：重启通知的"数字行号"契约**未改**，CUA 下它仍会失败并留下 `uncertain_pending`；这条在 [自检工具迁到 CUA 传输](../../proposed/process/2026-10-09-self-check-tools-move-to-cua-transport.md) 里跟进。
+- 边界：重启通知的"数字行号"契约**未改**，CUA 下它仍会失败并留下 `uncertain_pending`；这条在 [自检工具迁到 CUA 传输](../process/2026-10-09-self-check-tools-move-to-cua-transport.md) 里跟进。
