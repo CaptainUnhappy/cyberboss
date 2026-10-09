@@ -36,3 +36,11 @@ tmp/
 # directory - NTUSER.DAT, .ssh, .claude.json - and `git add -A` would otherwise
 # stage all of it. The directory itself is the operator's to delete, not ours.
 ~/
+
+# Working artifacts of the on-machine investigations (2026-10-09). `downloads/` is an
+# installer/report drop box (1.45 GB when this was written), `.research/` holds scraped
+# research output (450 files), and the quark-*.png are one-off window screenshots. They
+# are inputs to the work, not part of the repository.
+downloads/
+.research/
+quark-*.png
