@@ -43,6 +43,21 @@ $LegacyStackDeployed = (Get-ProjectEnvValue -Name "CYBERBOSS_WATCHDOG_LEGACY_STA
 
 **结果**：`-Mode Status` → `healthy=true`（exit 0）；`-Mode Once` 于 2026-10-09 15:44:15 记 `heartbeat healthy`（当天第一次全绿），任务已重新启用（State=Ready）。
 
+### `cyberboss` 组件在计划任务上下文里读不到命令行（2026-10-09 修）
+
+启用后 15:59 那拍报了 `components=cyberboss`（2/2 确认、计划 `Restart`，只被当日预算挡住，`retryAt` 指向 16:14）。两处对照：
+
+- 交互式 shell 里 `-Mode Status` → `cyberboss={alive:true, processAlive:true, identityVerified:true}`、`healthy=true`；
+- 计划任务（`wscript` 隐藏窗口）那一拍 → `cyberboss` 红。
+
+原因：`Test-VerifiedPidAlive` 用 `Get-CimInstance Win32_Process.CommandLine` 做身份证明，而**隐藏的计划任务上下文读不到该命令行**（返回空）→ 判成"不存活"。同一个坑脚本里早有记载（UIA 桥那个跨账号进程：`Test-UiaBridgePidVerified` 改用端点归属做代理），而且它还连带废掉了活动文件恢复——`Repair-BridgePidFileFromActivity` 内部的校验走的也是同一个 helper，所以恢复返回 0。
+
+处置（沿用"无法证明 ≠ 证明不存在"）：`Test-VerifiedPidAlive` 增加可选 `-CorroboratingPidFile`；命令行**读得到**时仍以命令行匹配为准，**读不到**时接受**进程自己写的 pid 文件**（`~/.cyberboss/cyberboss.pid`）作为佐证，并记一行日志。判定点只用于核心进程（`$bridgeAlive`），app-server 保持原样。
+
+实测（16:14:30 计划任务那一拍）：日志出现 `pid 31036 command line unreadable in this context; accepted via self-reported cyberboss.pid`，随后 `heartbeat healthy`、退出码 0、机器人 pid 未变。
+
+**同一族还剩一条**：重启通知的派发也走 8776 桥（`sendWeFlowUiaText`），退役后每拍 `retained action=uncertain_pending error=fetch failed`。已把卡住的那条取消（`cancelled` 30 条 / active 0），但这只是清理，**没有解决**"通知/金丝雀/`repair-verify.js` 三条工具都还在用退役桥"这件事——它们要一起改走 CUA 写侧。
+
 ## Verification
 
 `cyberboss-watchdog.ps1 -Mode Status`（只读，不触发修复）三组对照：

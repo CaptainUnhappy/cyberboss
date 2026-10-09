@@ -113,6 +113,9 @@ if ([string]::IsNullOrWhiteSpace($LegacyStackDeployed)) { $LegacyStackDeployed =
 $LegacyStackDeployed = @("0", "false", "no", "off") -notcontains $LegacyStackDeployed.Trim().ToLowerInvariant()
 $RestartNotificationState = Join-Path $StateDir "cyberboss-watchdog-restart-notifications.json"
 $BridgePidFile = Join-Path $LogDir "shared-wechat.pid"
+# The bot writes this itself; it corroborates the pid file when this context
+# cannot read another process's command line (see Test-VerifiedPidAlive).
+$CoreSelfPidFile = Join-Path $StateDir "cyberboss.pid"
 $AppServerPidFile = Join-Path $LogDir "shared-app-server.pid"
 $UiaPidFile = Join-Path $LogDir "weflow-uia-bridge.pid"
 $SharedPortText = Get-ProjectEnvValue -Name "CYBERBOSS_SHARED_PORT"
@@ -669,11 +672,31 @@ function Get-ProcessCommandLine {
 function Test-VerifiedPidAlive {
   param(
     [int]$PidValue,
-    [Parameter(Mandatory = $true)][string]$CommandPattern
+    [Parameter(Mandatory = $true)][string]$CommandPattern,
+    # A second, self-written record of the same pid (`~/.cyberboss/cyberboss.pid`).
+    # The command line is the strong identity proof, but it is not always
+    # *readable*: measured 2026-10-09, pid 31036 verified from an interactive shell
+    # while the same check from the hidden scheduled context came back empty - the
+    # watchdog then reported `components=cyberboss`, confirmed it on the next tick
+    # and planned a Restart of a healthy bot (the activity-based pid-file recovery
+    # failed for the same reason, because it verifies through this same helper).
+    # An unreadable command line is "cannot prove", never "proved absent".
+    [string]$CorroboratingPidFile = ""
   )
   if (-not (Test-PidAlive -PidValue $PidValue)) { return $false }
   $commandLine = Get-ProcessCommandLine -PidValue $PidValue
-  return -not [string]::IsNullOrWhiteSpace($commandLine) -and $commandLine -match $CommandPattern
+  if (-not [string]::IsNullOrWhiteSpace($commandLine)) {
+    return $commandLine -match $CommandPattern
+  }
+  if (-not [string]::IsNullOrWhiteSpace($CorroboratingPidFile)) {
+    $reportedPid = Read-PidFile -Path $CorroboratingPidFile
+    if ($reportedPid -gt 0 -and $reportedPid -eq $PidValue) {
+      $reportedName = [System.IO.Path]::GetFileName($CorroboratingPidFile)
+      Write-WatchdogLog "pid $PidValue command line unreadable in this context; accepted via self-reported $reportedName"
+      return $true
+    }
+  }
+  return $false
 }
 
 function Get-TcpListenerProcessIds {
@@ -3111,7 +3134,8 @@ function Get-HealthSnapshot {
   $bridgeProcessAlive = Test-PidAlive -PidValue $bridgePid
   $appServerProcessAlive = Test-PidAlive -PidValue $appServerPid
   $uiaProcessAlive = Test-PidAlive -PidValue $uiaPid
-  $bridgeAlive = Test-VerifiedPidAlive -PidValue $bridgePid -CommandPattern $BridgeCommandPattern
+  $bridgeAlive = Test-VerifiedPidAlive -PidValue $bridgePid -CommandPattern $BridgeCommandPattern `
+    -CorroboratingPidFile $CoreSelfPidFile
   if (-not $bridgeAlive) {
     # A stale pid file must not be read as "the core is dead": that verdict buys a
     # mechanical Restart, and the restart kills the live bot the pid file merely
