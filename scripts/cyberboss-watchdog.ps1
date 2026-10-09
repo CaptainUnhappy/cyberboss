@@ -150,6 +150,20 @@ $WeFlowCanaryConfigured = -not [string]::IsNullOrWhiteSpace($WeFlowCanaryChat) `
 $WeFlowCanaryTargetConflict = $WeFlowCanaryConfigured `
   -and -not [string]::IsNullOrWhiteSpace($WeFlowInboxChat) `
   -and $WeFlowCanaryChat.Trim() -ieq $WeFlowInboxChat.Trim()
+# Is the end-to-end heartbeat canary part of this deployment? The runner sends its
+# trigger through the WeFlow UIA bridge (`CYBERBOSS_WEFLOW_BRIDGE_BASE_URL`), and
+# that bridge belongs to the stack the wechat-db/CUA cutover retired: measured
+# 2026-10-09, the service logs `WeFlow UIA bridge skipped` and nothing listens on
+# 8776, so every attempt ends in `CANARY_REQUEST_FAILED: fetch failed` - a
+# transport that will never exist here. A switch that is off reports the canary as
+# disabled rather than failed, on the same principle as the model canary: the
+# status must say what is true, and a permanent red hides real faults.
+$WeFlowCanaryEnabledText = Get-ProjectEnvValue -Name "CYBERBOSS_ENABLE_WEFLOW_CANARY"
+$WeFlowCanaryEnabled = if ([string]::IsNullOrWhiteSpace($WeFlowCanaryEnabledText)) {
+  $true
+} else {
+  $WeFlowCanaryEnabledText -match "^(?i:1|true|yes|on)$"
+}
 # Single source of truth for "the app-side WeFlow inbox reader is part of this
 # deployment". Both WeFlow cursors (main + canary) are written by that reader, so
 # when it is disabled - inbound moved to the direct WeChat DB reader on
@@ -2366,6 +2380,33 @@ function Test-CanaryPrerequisites {
     -and $Snapshot.activity.healthy
 }
 
+<#
+  The heartbeat canary is not part of this deployment.
+
+  Its runner sends the trigger through the WeFlow UIA bridge, which the
+  wechat-db/CUA cutover retired (measured 2026-10-09: `WeFlow UIA bridge skipped`
+  in the service log, nothing listening on 8776, every attempt ending in
+  `CANARY_REQUEST_FAILED: fetch failed`). A component that cannot run here is
+  reported as disabled - healthy, never repairable - instead of as a permanent
+  failure that would drive repairs which cannot help.
+#>
+function New-DisabledCanaryStatus {
+  return [ordered]@{
+    healthy = $true
+    status = "disabled"
+    action = "not_run"
+    attempted = $false
+    repairable = $false
+    confirmedFailure = $false
+    code = ""
+    detail = "heartbeat canary is disabled by configuration (its UIA transport is retired on this deployment)"
+    lastAttemptAt = ""
+    lastSuccessAt = ""
+    lastFailureAt = ""
+    consecutiveFailures = 0
+  }
+}
+
 function Invoke-CanaryCheck {
   param(
     [switch]$Force,
@@ -3120,9 +3161,14 @@ function Get-HealthSnapshot {
   $replyObligations = Get-ReplyObligationHealth
   $mainDelivery = Get-MainDeliveryHealth
   $canary = Read-CanaryStatus
+  if (-not $WeFlowCanaryEnabled) {
+    # Not deployed here: report it disabled instead of failed (see
+    # New-DisabledCanaryStatus for the measured transport evidence).
+    $canary = New-DisabledCanaryStatus
+  }
   $modelCanary = Read-ModelCanaryStatus
   $canaryConfigurationFailure = Get-CanaryTargetConfigurationFailure
-  if ($null -ne $canaryConfigurationFailure) {
+  if ($WeFlowCanaryEnabled -and $null -ne $canaryConfigurationFailure) {
     $canary = $canaryConfigurationFailure
     # Health snapshots are observations; only Invoke-CanaryCheck records a
     # confirmed attempt after the idle gate has been satisfied.
@@ -4329,7 +4375,10 @@ try {
     -and $snapshot.deferredReplies.healthy `
     -and $snapshot.replyObligations.healthy
   $canaryInvoked = $false
-  if ($null -ne (Get-CanaryTargetConfigurationFailure)) {
+  if (-not $WeFlowCanaryEnabled) {
+    # Disabled by configuration: never probe it, never let it drive a repair.
+    $snapshot.canary = New-DisabledCanaryStatus
+  } elseif ($null -ne (Get-CanaryTargetConfigurationFailure)) {
     # This is a deterministic local configuration error. Confirm it without
     # waiting for user-idle/UI gates, while Invoke-CanaryCheck still guarantees
     # that the runner and UI dispatch are never reached.

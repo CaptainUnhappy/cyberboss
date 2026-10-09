@@ -33,6 +33,16 @@ $LegacyStackDeployed = (Get-ProjectEnvValue -Name "CYBERBOSS_WATCHDOG_LEGACY_STA
 
 `49d40e5 fix(watchdog): 不再要求已停用的 WeFlow 入站游标` 用 `$WeFlowInboxRequired`（由 `CYBERBOSS_ENABLE_WEFLOW_INBOX` 推导）把**两个退役 WeFlow 游标移出"必需队列"**，解决的是 `inboxQueue` 与 canary 的 durable-backlog 分支。本标志是它的**超集**：另外覆盖 `uia`/`send-source`/`replyObligations`，并把五个组件的口径统一成"这套栈没部署"。两条同时存在不冲突（`49d40e5` 让队列不再必需，本标志让组件不再算故障）。
 
+### 心跳金丝雀的传输也属于退役栈（2026-10-09 补）
+
+装好"退役组件不算故障"之后，唯一剩下的红是 `canary`。实测它的失败是**传输**而非身份：金丝雀 runner 用 `CYBERBOSS_WEFLOW_BRIDGE_BASE_URL`（8776）发触发，而 CUA 切换后服务日志写 `WeFlow UIA bridge skipped`、**8776 无人监听**，于是每次尝试 270ms 就 `CANARY_REQUEST_FAILED: fetch failed`。也就是说这条组件在本部署上**永远不会绿**。
+
+处置：新增 `CYBERBOSS_ENABLE_WEFLOW_CANARY`（缺省 `true`；本机 `.env` 设 `false`）。关掉时，看门狗把金丝雀报成 `status=disabled / healthy=true / repairable=false`（`New-DisabledCanaryStatus`），并且 `Once` 路径**不再探测它**（不烧预算、不产生假失败）。这与既有模型金丝雀的处理同一原则：状态要如实，"等的东西不存在"不该长期挂红（见 2026-09-28 交接里的同一条）。
+
+同一原则的代价与缺口：这台机器上**端到端自检少了一条**——而 `scripts/repair-verify.js` 同样走 8776 桥发触发，在 CUA 栈上现在也是 `fetch failed`。真正的端到端证明目前只能靠生产流量本身（`wechat-db inbox stats delivered>0` + 真实往来）。让金丝雀/验证脚本改走 CUA 写侧（`src/integrations/wechat-cua/outbound.js`）是后续工作，未做。
+
+**结果**：`-Mode Status` → `healthy=true`（exit 0）；`-Mode Once` 于 2026-10-09 15:44:15 记 `heartbeat healthy`（当天第一次全绿），任务已重新启用（State=Ready）。
+
 ## Verification
 
 `cyberboss-watchdog.ps1 -Mode Status`（只读，不触发修复）三组对照：
