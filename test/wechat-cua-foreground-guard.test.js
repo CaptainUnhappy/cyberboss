@@ -122,6 +122,30 @@ test("the guard stays parked for the cooldown after a helper failure, then retri
   assert.equal(calls, afterFailure + 1, "the cooldown lets it try again");
 });
 
+test("a refused restore is said out loud, but not on every retry", () => {
+  // 2026-10-09: a wrong thread id made every restore fail, and the only trace was a
+  // `leftAlone` counter - the operator saw WeChat keep the focus and nothing in the log
+  // explained it. A refusal now warns at most once a minute.
+  let now = 1_000;
+  const warnings = [];
+  const guard = createForegroundGuard({
+    request: () => ({ ok: true, restored: false, reason: "refused", attachedForeground: false, setOk: false, lastError: 87 }),
+    now: () => now,
+    log: (message) => warnings.push(message),
+  });
+
+  assert.equal(guard.endIfStolen({ hwnd: 262824 }, 4242), false);
+  assert.equal(warnings.filter((line) => /refused to give the foreground back/u.test(line)).length, 1);
+
+  now += 5_000;
+  guard.endIfStolen({ hwnd: 262824 }, 4242);
+  assert.equal(warnings.length, 1, "the throttle keeps it to one line a minute");
+
+  now += 61_000;
+  guard.endIfStolen({ hwnd: 262824 }, 4242);
+  assert.equal(warnings.length, 2, "and it speaks again once the minute is up");
+});
+
 test("CYBERBOSS_CUA_FOREGROUND_GUARD=0 turns the guard off", () => {
   let asked = 0;
   const guard = createForegroundGuard({

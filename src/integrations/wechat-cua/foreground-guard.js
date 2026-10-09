@@ -78,6 +78,7 @@ function createForegroundGuard({
     disabledUntil: 0,
     lastError: "",
     lastAnswer: null,
+    lastRefusedWarnAt: null,
     counts: { captures: 0, restored: 0, leftAlone: 0, failures: 0, skipped: 0 },
   };
 
@@ -224,6 +225,20 @@ function createForegroundGuard({
         return true;
       }
       state.counts.leftAlone += 1;
+      // `refused` is the one answer that means "we tried and Windows said no" - and it is
+      // exactly what stayed invisible on 2026-10-09, when a wrong thread id made every
+      // restore fail while the only counters that moved were `leftAlone`. Warn, but
+      // throttle: an unmovable foreground (e.g. an elevated window, which UIPI forbids
+      // us from moving) would otherwise repeat the line on every foreground action.
+      if (answer.reason === "refused"
+        && (state.lastRefusedWarnAt === null || now() - state.lastRefusedWarnAt > 60_000)) {
+        state.lastRefusedWarnAt = now();
+        log(
+          "cua foreground guard: Windows refused to give the foreground back "
+          + `(target=${token.hwnd} owner=${pid} attachedForeground=${answer.attachedForeground} `
+          + `setOk=${answer.setOk} lastError=${answer.lastError}); the user's window may stay behind WeChat`
+        );
+      }
       return false;
     },
     stats() {
