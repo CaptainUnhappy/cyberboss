@@ -70,6 +70,21 @@ Status: implemented
 
 离线：`test/stream-delivery.test.js` +2 例（42 例全绿），受影响三套 67 例全绿。
 
+### 验收结论（2026-10-09 收尾）
+
+四项端到端验收全部通过，都在当前活着的那个栈上重跑过：
+
+| 验收项 | 结果 | 现场证据（节选） |
+|---|---|---|
+| CUA 写侧闭环 | PASS | `VERDICT: closed loop OK (read -> decide -> send -> verify)`；`verify=preview row: "CUA-LOOP-…"`；自己的回声被抑制 |
+| 前台动作后归还焦点 | PASS | `25856 → 13888 → 25856`，激活 250ms / 188ms，两次都在 1000ms 预算内：`VERDICT: focus returned` |
+| 延迟补发：重臂→改道→重试送达 | PASS | `re-armed senders=1` → `re-routed … from=weflow-uia to=wechat-cua` → `cua send slow chat=文件传输助手 totalMs=9251` → `delivered count=1`；队列 0、输入框 0 字 |
+| 真实对端回合 | PASS | `delivered talker=wxid_ubo0cy5xh4px22 localId=174 direction=incoming` → ack → `resumed session … for window weflow:柳毓琳` → `cua send slow chat=柳毓琳 totalMs=4126`；义务账本两条 `verified / certain`（同一形状在修复前是 `failed / delivery_uncertain`） |
+
+离线闸门同批复跑：`npm run check` 0、`verify-notes` 61 篇全绿、五套测试 114 例全绿。
+
+两条**已知残留**（都不影响"发出去"这件事，但记在这里）：① 草稿落盘时机（见上）；② CUA 的 local id 是字符串，被流层的"正整数"过滤掉，所以 CUA 回复验收入账时 `localId` 为空——账本少一个可对账的 id，达标判定不受影响。
+
 ## Alternatives considered
 
 - **只修改道、保留统一 8 次上限**：最强理由是改动面最小、重试噪声有界，而且"陈旧路由"才是那 10 条的**直接**死因。否决原因是操作者要的是"这条通道不该压着不发"，而统一上限意味着桌面通道在对方沉默、桌面被占用、驱动半死这些**都可恢复**的情形下仍会把回复退休掉；上限的来源本来就不属于它。
