@@ -1374,11 +1374,27 @@ class CyberbossApp {
   async handleWeFlowInboxMessage(message, snapshot = {}) {
     const chatUsername = normalizeCommandArgument(snapshot.chatUsername)
       || normalizeCommandArgument(this.config.weflowInboxChat);
+    // Two different names travel with one inbound and they are NOT interchangeable:
+    // the chat's label is what a writer opens, the wxid is what identifies it.
+    //
+    // The db-inbox path puts the DISPLAY NAME in `chatUsername` (deliberately: that
+    // is what the CUA writer resolves) and the wxid in `chatTalker`; the legacy
+    // WeFlow path puts the wxid in `chatUsername` and nothing here. Handing the
+    // label to the identity checks broke both of them (measured 2026-10-08/09):
+    //
+    //  * the echo ledger keys entries by wxid (181/181 entries), so an observed row
+    //    was never matched and our own acknowledgements came back as `self_manual`;
+    //  * the heartbeat canary compares the identity against its configured canary
+    //    wxid, so a reserved canary trigger arriving on the db-inbox path was
+    //    quarantined as `manifest_identity_mismatch` and never answered.
+    const chatIdentity = normalizeCommandArgument(snapshot.chatTalker)
+      || normalizeCommandArgument(message?.talker)
+      || chatUsername;
     let effectiveMessage = message;
     let classification;
     try {
       classification = await this.weflowMessageLedger?.classifyObservedOutgoing({
-        talker: chatUsername,
+        talker: chatIdentity,
         localId: message.localId,
         messageId: message.id,
         text: message.text,
@@ -1395,7 +1411,7 @@ class CyberbossApp {
       canary = await this.weflowHeartbeatCanary?.handleObservedMessage({
         message,
         classification,
-        talker: chatUsername,
+        talker: chatIdentity,
       });
     } catch (error) {
       console.warn(`[cyberboss] WeFlow heartbeat canary waiting for retry: ${formatErrorMessage(error)}`);
@@ -1595,15 +1611,21 @@ class CyberbossApp {
   }
 
   async handleWeFlowCanaryInboxMessage(message, snapshot = {}) {
-    const chatUsername = normalizeCommandArgument(snapshot.chatUsername);
-    if (!chatUsername || chatUsername !== normalizeCommandArgument(this.config.weflowCanaryChat)) {
+    // Same label/identity split as `handleWeFlowInboxMessage`: on the db-inbox path
+    // the label sits in `chatUsername`, so the canary gate must read the wxid or it
+    // rejects the very chat it is looking for.
+    const chatLabel = normalizeCommandArgument(snapshot.chatUsername);
+    const chatIdentity = normalizeCommandArgument(snapshot.chatTalker)
+      || normalizeCommandArgument(message?.talker)
+      || chatLabel;
+    if (!chatIdentity || chatIdentity !== normalizeCommandArgument(this.config.weflowCanaryChat)) {
       console.warn("[cyberboss] WeFlow canary marker ignored from an unexpected talker");
       return true;
     }
     let classification;
     try {
       classification = await this.weflowMessageLedger?.classifyObservedOutgoing({
-        talker: chatUsername,
+        talker: chatIdentity,
         localId: message.localId,
         messageId: message.id,
         text: message.text,
@@ -1620,7 +1642,7 @@ class CyberbossApp {
       canary = await this.weflowModelCanary?.handleObservedMessage({
         message,
         classification,
-        talker: chatUsername,
+        talker: chatIdentity,
       });
     } catch (error) {
       console.warn(`[cyberboss] WeFlow model canary waiting for retry: ${formatErrorMessage(error)}`);
@@ -1638,7 +1660,7 @@ class CyberbossApp {
       canary = await this.weflowHeartbeatCanary?.handleObservedMessage({
         message,
         classification,
-        talker: chatUsername,
+        talker: chatIdentity,
       });
     } catch (error) {
       console.warn(`[cyberboss] WeFlow heartbeat canary waiting for retry: ${formatErrorMessage(error)}`);

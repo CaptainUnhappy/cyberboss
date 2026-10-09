@@ -350,3 +350,81 @@ test("a crash after verified reply dispatch replays through the ledger without a
   assert.equal(recovered.reply.replyLocalId, "502");
   assert.equal(bridgeRequests, 1);
 });
+
+/** A generic inbound handler wired to fakes, for the call-site tests below. */
+function createInboundAppLike(fixture) {
+  const ledgerTalkers = [];
+  const { CyberbossApp } = require("../src/core/app");
+  return {
+    CyberbossApp,
+    ledgerTalkers,
+    appLike: {
+      config: {
+        weflowInboxChat: "wxid_ubo0cy5xh4px22",
+        weflowCanaryChat: TALKER,
+        weflowCanaryDisplayName: CONTACT,
+      },
+      weflowMessageLedger: {
+        async classifyObservedOutgoing(observed) {
+          ledgerTalkers.push(observed.talker);
+          // A reserved trigger is an outgoing row the ledger does NOT own.
+          return { origin: "self_manual", matched: false };
+        },
+      },
+      weflowHeartbeatCanary: fixture.canary,
+    },
+  };
+}
+
+test("a db-inbox canary trigger is identified by its wxid, not by the chat label", async (t) => {
+  // Regression for the 2026-10-09 production failure: the db-inbox source puts the
+  // chat's DISPLAY NAME in `chatUsername` (that is what the CUA writer resolves) and
+  // the wxid in `chatTalker`. The generic inbound handler handed the label to the
+  // ledger and to this canary, so the reserved trigger from the canary chat was
+  // quarantined as `manifest_identity_mismatch` and never answered - which kept the
+  // watchdog's canary component red and planned a Restart every ~30 minutes.
+  const fixture = createHarness(t);
+  const { appLike, ledgerTalkers, CyberbossApp } = createInboundAppLike(fixture);
+
+  const accepted = await CyberbossApp.prototype.handleWeFlowInboxMessage.call(
+    appLike,
+    {
+      id: "trigger-server-249",
+      localId: 249,
+      direction: "outgoing",
+      text: fixture.triggerText,
+      receivedAt: new Date(fixture.nowMs - 100).toISOString(),
+      // The db-inbox envelope carries the wxid alongside the label.
+      talker: TALKER,
+    },
+    { chat: CONTACT, chatUsername: CONTACT, chatTalker: TALKER },
+  );
+
+  assert.equal(accepted, true);
+  assert.deepEqual(ledgerTalkers, [TALKER], "the ledger is keyed by wxid");
+  assert.equal(fixture.sends.length, 1, "the reserved trigger must be answered, not quarantined");
+  assert.equal(fixture.sends[0].weflowTalker, TALKER);
+  assert.equal(fixture.sends[0].text, fixture.replyText);
+});
+
+test("a legacy WeFlow snapshot that already carries the wxid in chatUsername still works", async (t) => {
+  const fixture = createHarness(t);
+  const { appLike, ledgerTalkers, CyberbossApp } = createInboundAppLike(fixture);
+
+  const accepted = await CyberbossApp.prototype.handleWeFlowInboxMessage.call(
+    appLike,
+    {
+      id: "trigger-server-250",
+      localId: 250,
+      direction: "outgoing",
+      text: fixture.triggerText,
+      receivedAt: new Date(fixture.nowMs - 100).toISOString(),
+    },
+    // Legacy shape: no chatTalker, the wxid is the `chatUsername`.
+    { chat: CONTACT, chatUsername: TALKER },
+  );
+
+  assert.equal(accepted, true);
+  assert.deepEqual(ledgerTalkers, [TALKER]);
+  assert.equal(fixture.sends.length, 1);
+});
