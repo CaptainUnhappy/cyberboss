@@ -35,12 +35,19 @@ function normalizeBaseUrl(value) {
   return normalizeText(value).replace(/\/+$/, "");
 }
 
-/** CUA: the bot's own write path, without a ledger claim. */
+/** CUA: the bot's own write path. The ledger claim is optional and off by default. */
 async function sendViaCua(config, {
   talker = "",
   text = "",
   contact = "",
   chatLabel = "",
+  // A verification trigger must stay UNCLAIMED so the bot reads it as same-account
+  // manual input; a system notice (the restart notification) must be claimed so the bot
+  // does not answer its own notice and so the notice can be reconciled to `verified`.
+  // The caller decides, and the default is the conservative one.
+  messageLedger = null,
+  messageKind = "",
+  idempotencyKey = "",
   sendImpl = sendWeChatCuaText,
 } = {}) {
   const startedAtMs = Date.now();
@@ -49,7 +56,8 @@ async function sendViaCua(config, {
     text,
     contact,
     chatLabel,
-    messageLedger: null,
+    messageLedger: messageLedger || null,
+    ...(messageLedger ? { messageKind, idempotencyKey } : {}),
   });
   const chat = normalizeText(result?.chat);
   const expectedChat = normalizeText(chatLabel || contact);

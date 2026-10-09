@@ -32,7 +32,9 @@ Status: implemented
 - **sender 判据**：`isExpectedCanarySender` 要求行的 `senderUsername === talker`，这只在金丝雀会话是**本账号自聊**时成立；本部署的金丝雀会话是**另一个账号**（talker `wxid_s3178…`、sender `wxid_ty69…`），于是 `unique()` 一行都匹配不到。现在改为"sender 是 talker **或**该行是发出行"（`unique()` 本来就要求 `isSend`）。
 - **drain 判据**：原来读专用 canary 源的游标 `weflow-canary-inbox-cursor.json`，而那套源在本部署不跑；db 入站的游标是 `seenIds`（消息 id，没有 localId）。新增 `inspectCanaryDrain`：db 入站部署（`CYBERBOSS_ENABLE_WECHAT_DB_INBOX`）下，"回声已被账本认领并被 db 入站吞掉 + runner 自己读到了回复行"即为达标；老栈仍走原游标校验。
 
-**5. 重启通知派发本次不动**：它的"已送达"判据绑死在**数字行号**上（`dispatchRestartNotification` 要求 `sendResult.localId` 是正数、持久账本同号 `verified`；看门狗侧也要求 `localId -match '^[1-9]\d*$'`）。CUA 给的是哈希 id，行号只能等读侧观察到——改它要同时改这两处回执契约。代价：新通知会投递失败并留一条 `uncertain_pending`（当前 active 0）。
+**5. 重启通知派发也已搬到 CUA（2026-10-09 当天补完）**：它的"已送达"判据原来绑死在**数字行号**上（`dispatchRestartNotification` 要求 `sendResult.localId` 为正数、持久账本同号 `verified`；看门狗侧 `localId -match '^[1-9]\d*$'`）。现在：① 派发按部署选传输（CLI 的请求文件没有 config，所以开关从 `.env` 读，并把解析结果显式传给 helper）；② 送达 id 走共享归一化器 `src/core/delivery-local-id.js`（`normalizeDeliveryLocalId`），本文件里那两个 `*PositiveLocalId` 助手改为委派它；③ 回执规则分两种——两个 id 都是数字时必须相等（原严格规则不变），出现不透明 token 时以"账本同 idempotencyKey 的条目已 verified"为准则，并落盘真正持久的那个 id；④ 看门狗侧两处正则放宽为 `^([1-9]\d*|[A-Za-z0-9][A-Za-z0-9_-]{3,63})$`。
+　真机（2026-10-09 18:47）：手工 enqueue+activate+dispatch 一条通知 → CUA 发出（日志 `cua send slow chat=Ally totalMs=4029`），通知行出现在自聊（`localId 8`）；随后账本条目 `messageKind=watchdog_restart_notification / talker=wxid_ty69l7hjiqt012 / status=verified / localId=8`，即"观察到的行号"回填进账本 → 通知可被判 verified。
+　注意：通知**必须**写账本（与验证触发相反）——它是我们自己的系统消息，不认领就会被机器人当成同号人工输入去回答；`sendViaCua` 因此加了可选 `messageLedger`（缺省仍是不认领）。
 
 ## Verification
 

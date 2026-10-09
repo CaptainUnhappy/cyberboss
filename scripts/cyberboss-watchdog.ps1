@@ -3349,7 +3349,12 @@ function Get-WatchdogRestartNotificationStatus {
     $result.repairIdentity = [string]$latest.repairIdentity
     $result.repairMode = [string]$latest.repairMode
     $result.localId = [string]$latest.localId
-    $result.verified = [string]$latest.status -eq "verified" -and $result.localId -match "^[1-9]\d*$"
+    # A delivery id is either the client's numeric row id (bridge) or the content-derived
+    # token CUA produces; requiring digits only would report a genuinely delivered CUA
+    # notice as unverified forever (measured 2026-10-09). Keep both shapes, reject
+    # anything that could not have come from a sender.
+    $result.verified = [string]$latest.status -eq "verified" `
+      -and $result.localId -match "^([1-9]\d*|[A-Za-z0-9][A-Za-z0-9_-]{3,63})$"
     $result.attemptCount = [Math]::Max(0, [int]$latest.attemptCount)
     $result.lastAttemptAt = [string]$latest.lastAttemptAt
     $result.activatedAt = [string]$latest.activatedAt
@@ -4263,7 +4268,7 @@ try {
       $notificationResults = @(Invoke-WatchdogRestartNotification -Action "drain")
       foreach ($notificationResult in $notificationResults) {
         if ([bool]$notificationResult.verified `
-            -and [string]$notificationResult.localId -match "^[1-9]\d*$") {
+            -and [string]$notificationResult.localId -match "^([1-9]\d*|[A-Za-z0-9][A-Za-z0-9_-]{3,63})$") {
           Write-WatchdogLog "pending restart notification verified localId=$($notificationResult.localId) identity=$($notificationResult.repairIdentity)"
         } elseif ([string]$notificationResult.action -eq "error") {
           Write-WatchdogLog "pending restart notification drain failed error=$($notificationResult.error)"

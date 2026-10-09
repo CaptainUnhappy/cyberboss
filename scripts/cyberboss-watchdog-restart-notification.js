@@ -9,6 +9,16 @@ const path = require("node:path");
 
 const { WeFlowMessageLedgerStore } = require("../src/integrations/weflow-message-ledger-store");
 const { sendWeFlowUiaText } = require("../src/integrations/weflow-outbound");
+const { normalizeDeliveryLocalId } = require("../src/core/delivery-local-id");
+const { sendAccountText } = require("./shared-account-send");
+
+/** Which write path this deployment has, when the caller did not say. */
+function resolveCuaEnabled(config = {}) {
+  if (config.wechatCuaEnabled === true || config.wechatCuaEnabled === false) {
+    return config.wechatCuaEnabled;
+  }
+  return /^(1|true|yes|on)$/i.test(String(process.env.CYBERBOSS_ENABLE_WECHAT_CUA || "").trim());
+}
 
 const STATE_VERSION = 1;
 const MESSAGE_KIND = "watchdog_restart_notification";
@@ -322,34 +332,64 @@ async function dispatchRestartNotification(options = {}, deps = {}) {
   writeRestartNotificationState(stateFile, state);
 
   try {
-    const sendResult = await sendWeFlowUiaText({
+    // Which write path this deployment has. The restart notice followed the same
+    // migration as the canary and `repair-verify`: the WeFlow UIA bridge it used to
+    // post to was retired with the wechat-db/CUA cutover (`fetch failed`, notice never
+    // delivered). CUA is the bot's own write path, and this send DOES claim the ledger -
+    // unlike a verification trigger, a system notice must be attributable as ours so the
+    // bot does not answer it as manual input.
+    const mergedConfig = {
       ...(options.config || {}),
       weflowInboxChat: notification.targetTalker,
       weflowInboxDisplayName: notification.targetContact,
-    }, {
-      text: notification.text,
-      messageKind: notification.messageKind,
-      idempotencyKey: notification.idempotencyKey,
-      messageLedger: ledger,
-      contact: notification.targetContact,
-      talker: notification.targetTalker,
+    };
+    const useCua = resolveCuaEnabled(mergedConfig);
+    const sendResult = useCua
+      ? await (deps.sendAccountTextImpl || sendAccountText)({
+        // The helper obeys `config.wechatCuaEnabled`, so hand it the value resolved here
+        // (the CLI request file carries no config of its own).
+        config: { ...mergedConfig, wechatCuaEnabled: true },
+        talker: notification.targetTalker,
+        contact: notification.targetContact,
+        chatLabel: notification.targetContact,
+        text: notification.text,
+        messageKind: notification.messageKind,
+        idempotencyKey: notification.idempotencyKey,
+        messageLedger: ledger,
+      })
+      : await sendWeFlowUiaText(mergedConfig, {
+        text: notification.text,
+        messageKind: notification.messageKind,
+        idempotencyKey: notification.idempotencyKey,
+        messageLedger: ledger,
+        contact: notification.targetContact,
+        talker: notification.targetTalker,
       exactContact: true,
       requireDesktopIdleSeconds: normalizeNonNegativeInteger(options.requireDesktopIdleSeconds),
     }, deps.fetchImpl || globalThis.fetch);
 
     const localId = normalizePositiveLocalId(sendResult?.localId);
     if (sendResult?.verified === true && localId) {
-      // sendWeFlowUiaText updates the ledger first. Re-read it and require the
-      // same verified receipt before clearing the independent durable obligation.
+      // The transport's own receipt is not enough: this notice carries an independent
+      // durable obligation, so the ledger must agree. Two shapes are legitimate now.
+      //
+      //  * the bridge returns the client's numeric row id and updates the ledger itself,
+      //    so the ids must be equal (the original, strictest rule);
+      //  * CUA returns a content-derived token of its own and the ledger only becomes
+      //    `verified` once the reader observes the row - possibly under the row's numeric
+      //    id instead of the token. Comparing ids there would never match, so an opaque
+      //    receipt is accepted when the ledger entry for the same idempotency key is
+      //    verified, and the id that is actually durable is the one we persist.
       const verifiedEntry = ledger.findEntry({
         talker: notification.targetTalker,
         idempotencyKey: notification.idempotencyKey,
       });
-      if (verifiedEntry?.status === "verified"
-          && normalizePositiveLocalId(verifiedEntry.localId) === localId) {
+      const ledgerLocalId = normalizePositiveLocalId(verifiedEntry?.localId);
+      const idsAgree = !ledgerLocalId || !localId || ledgerLocalId === localId;
+      if (verifiedEntry?.status === "verified" && idsAgree) {
         notification = updateNotification(state, notification.repairIdentity, {
           status: "verified",
-          localId,
+          localId: ledgerLocalId || localId,
           verifiedAt: new Date(nowMs).toISOString(),
           updatedAt: new Date(nowMs).toISOString(),
           lastError: "",
@@ -668,14 +708,22 @@ function normalizeNonNegativeInteger(value) {
   return Number.isSafeInteger(numeric) && numeric >= 0 ? numeric : 0;
 }
 
+/**
+ * A delivery id, in either shape this deployment can produce.
+ *
+ * The names are kept from the digits-only era so the call sites stay readable, but the
+ * judgement is now the shared one (`src/core/delivery-local-id.js`): the bridge returns
+ * the client's numeric row id, CUA returns a content-derived token, and this whole file
+ * used to throw the token away - so a notice that CUA had genuinely delivered could
+ * never be marked verified (measured 2026-10-09, the last numeric-id holdout after the
+ * transport migration).
+ */
 function normalizePositiveLocalId(value) {
-  const text = String(value ?? "").trim();
-  if (!/^[1-9]\d*$/u.test(text)) return "";
-  try { return BigInt(text) > 0n ? text : ""; } catch { return ""; }
+  return normalizeDeliveryLocalId(value);
 }
 
 function isPositiveLocalId(value) {
-  return Boolean(normalizePositiveLocalId(value));
+  return Boolean(normalizeDeliveryLocalId(value));
 }
 
 function formatError(error) {
@@ -693,6 +741,12 @@ function parseArgs(argv) {
 }
 
 async function runCli() {
+  // The watchdog invokes this as a CLI with a request file, and that file carries no
+  // `config`, so the transport switch has to come from the deployment's environment.
+  // Loaded here (CLI only) rather than at import: an in-process caller must not inherit
+  // the repo's `.env` behind its back - that silently switched every bridge fixture in
+  // the test suite onto CUA.
+  require("dotenv").config({ path: path.join(__dirname, "..", ".env") });
   const args = parseArgs(process.argv.slice(2));
   const request = args.requestFile
     ? JSON.parse(fs.readFileSync(path.resolve(args.requestFile), "utf8"))

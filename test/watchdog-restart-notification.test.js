@@ -820,3 +820,87 @@ test("main delivery health excludes a certain watchdog restart-notification fail
   assert.equal(health.terminalFailureCount, 0);
   assert.notEqual(health.reason, "terminal_outbound_failed");
 });
+
+test("a CUA notice verifies on its opaque delivery id", async (t) => {
+  // The restart notice was the last holdout that required a digits-only delivery id, so a
+  // notice CUA had genuinely delivered could never be marked verified (2026-10-09). The
+  // CUA id is a content-derived token; the ledger becomes `verified` only once the reader
+  // observes the row.
+  const fixture = createFixture(t, {
+    config: {
+      wechatCuaEnabled: true,
+      weflowBridgeBaseUrl: "http://127.0.0.1:8766",
+      weflowBridgeTimeoutMs: 1_000,
+    },
+  });
+  ensureRestartNotification(fixture);
+  activateRestartNotification(fixture);
+
+  const CUA_ID = "a1b2c3d4e5f60718";
+  let lookups = 0;
+  const ledger = {
+    findEntry() {
+      lookups += 1;
+      if (lookups === 1) return null; // nothing claimed before the send
+      return { status: "verified", localId: CUA_ID, verifiedAt: "2026-10-09T10:30:00.000Z" };
+    },
+  };
+  const sends = [];
+  const result = await dispatchRestartNotification(fixture, {
+    messageLedger: ledger,
+    sendAccountTextImpl: async (options) => {
+      sends.push(options);
+      return {
+        transport: "wechat-cua",
+        dispatched: true,
+        verified: true,
+        localId: CUA_ID,
+        chat: fixture.primaryContact,
+        uncertain: false,
+        verificationError: "",
+      };
+    },
+  });
+
+  assert.equal(sends.length, 1, "the notice must actually go out over CUA");
+  assert.equal(sends[0].talker, fixture.primaryTalker);
+  assert.equal(sends[0].idempotencyKey, findNotification(readJson(fixture.stateFile)).idempotencyKey);
+  assert.equal(result.action, "verified");
+  assert.equal(findNotification(readJson(fixture.stateFile)).localId, CUA_ID);
+});
+
+test("a verified ledger entry with a different numeric id is still rejected", async (t) => {
+  const fixture = createFixture(t, {
+    config: {
+      wechatCuaEnabled: true,
+      weflowBridgeBaseUrl: "http://127.0.0.1:8766",
+      weflowBridgeTimeoutMs: 1_000,
+    },
+  });
+  ensureRestartNotification(fixture);
+  activateRestartNotification(fixture);
+
+  let lookups = 0;
+  const ledger = {
+    findEntry() {
+      lookups += 1;
+      if (lookups === 1) return null;
+      return { status: "verified", localId: "999", verifiedAt: "2026-10-09T10:31:00.000Z" };
+    },
+  };
+  const result = await dispatchRestartNotification(fixture, {
+    messageLedger: ledger,
+    sendAccountTextImpl: async () => ({
+      transport: "wechat-cua",
+      dispatched: true,
+      verified: true,
+      localId: "700",
+      chat: fixture.primaryContact,
+      uncertain: false,
+      verificationError: "",
+    }),
+  });
+
+  assert.equal(result.action, "uncertain_pending", "numeric ids must still agree");
+  assert.equal(findNotification(readJson(fixture.stateFile)).status, "uncertain_pending");
+});
