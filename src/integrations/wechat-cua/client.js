@@ -92,6 +92,30 @@ const DRIVER_UNAVAILABLE = /daemon is not running/i;
 const WINDOW_MINIMIZED = /window_minimized|window is minimized/i;
 
 /**
+ * The driver tools that can raise or focus a window, whether or not the caller asked
+ * for `delivery_mode: "foreground"`.
+ *
+ * Everything here is bracketed by the foreground guard. The read-only tools
+ * (`get_window_state`, `list_windows`) and the session lifecycle calls are deliberately
+ * absent: they never move the focus, and they are the most frequent calls in the path.
+ *
+ * `bring_to_front` is included even though nothing in this client calls it any more -
+ * it is exactly the tool that leaves WeChat in front, so if a future caller reaches for
+ * it, it should be guarded by default rather than by remembering.
+ */
+const FOCUS_CAPABLE_TOOLS = new Set([
+  "click",
+  "type_text",
+  "press_key",
+  "set_value",
+  "hotkey",
+  "clipboard_write",
+  "bring_to_front",
+  "scroll",
+  "drag",
+]);
+
+/**
  * What a conversation switch actually costs, measured rather than assumed.
  *
  * 2026-10-01, sampling `GetForegroundWindow` every 50ms around the switch:
@@ -214,15 +238,29 @@ class CuaSession {
   /**
    * Which guard, if any, this call needs.
    *
-   * Only calls that ask for `delivery_mode: "foreground"` take the user's foreground
-   * at all, and only a session driving the REAL driver can hand it back - an injected
-   * `exec` is the offline/test seam, so it never starts a helper. Resolving lazily (not
-   * in the constructor) also means the reader path pays nothing: a session that only
-   * reads windows never compiles the Win32 helper.
+   * The predicate used to be `delivery_mode === "foreground"` alone, on the assumption
+   * that a background call never touches the focus. That assumption is wrong on this
+   * driver: `press_key`/`click`/`set_value` asked to stay in the background are
+   * best-effort, and the driver escalates to a foreground activation by itself when the
+   * background delivery fails (measured 2026-10-06: 2 of 5 background rounds produced a
+   * ~130ms activation, and one round kept the foreground). A caller that asks for
+   * `background` therefore still needs the focus handed back - the operator's report
+   * ("it still holds the window and the focus for a moment after a send") is exactly
+   * what an unwrapped escalation looks like.
+   *
+   * So the rule is by TOOL: everything that can raise or focus a window is wrapped, and
+   * the read-only tools (snapshots, window lists, session lifecycle) are not - they are
+   * also the most frequent calls, and wrapping them would buy nothing.
+   *
+   * Only a session driving the REAL driver can hand the focus back: an injected `exec`
+   * is the offline/test seam and never starts a helper, and resolving lazily (not in the
+   * constructor) means a session that only reads windows never compiles the Win32
+   * helper at all.
    */
-  foregroundGuardFor(args) {
-    if (args?.delivery_mode !== "foreground") return null;
+  foregroundGuardFor(tool, args) {
     if (this.foregroundGuard === null) return null;
+    const explicitForeground = args?.delivery_mode === "foreground";
+    if (!explicitForeground && !FOCUS_CAPABLE_TOOLS.has(tool)) return null;
     if (this.foregroundGuard) return this.foregroundGuard;
     if (this.exec !== defaultExec) return null;
     this.foregroundGuard = sharedForegroundGuard();
@@ -253,16 +291,16 @@ class CuaSession {
    * executing it - a refused `type_text` typed nothing - and it happens exactly
    * once, so a genuinely dead driver cannot turn into an unbounded retry loop.
    *
-   * This is also the ONE place that gives the foreground back. Every call that asks
-   * the driver for `delivery_mode: "foreground"` (a conversation switch, the sending
-   * newline, the 发送 button, the Return fallback) transiently owns the user's
-   * foreground, and 0.31.0 only *usually* hands it back - so the guard remembers the
-   * window the user was in and restores it when the driver did not. Wrapping here
-   * rather than at the five call sites is deliberate: a sixth foreground action added
-   * later cannot forget to do it (see foreground-guard.js for the measurements).
+   * This is also the ONE place that gives the foreground back. Any call that can raise
+   * or focus a window - an explicit `delivery_mode: "foreground"`, or one of the
+   * tools in `FOCUS_CAPABLE_TOOLS`, which the driver may escalate on its own - is
+   * bracketed by a capture/restore, and 0.31.0 only *usually* hands the foreground
+   * back by itself. Wrapping here rather than at the call sites is deliberate: a sixth
+   * focus-taking action added later cannot forget to do it (see foreground-guard.js for
+   * the measurements).
    */
   call(tool, args) {
-    const guard = this.foregroundGuardFor(args);
+    const guard = this.foregroundGuardFor(tool, args);
     if (!guard) {
       return this.dispatch(tool, args);
     }
@@ -1221,6 +1259,7 @@ module.exports = {
   CuaSession,
   toTarget,
   FOREGROUND_ACTIVATION_COST,
+  FOCUS_CAPABLE_TOOLS,
   findWeChatWindow,
   currentConversation,
   ensureConversation,

@@ -144,10 +144,11 @@ function createForegroundGuard({
       return { ok: false, error: state.lastError || "no foreground helper" };
     }
     state.everAnswered = true;
-    // Kept for `stats()`: "why did it not give the focus back?" has four different
-    // answers (already / not-ours / gone / it never tried) and the operator should not
-    // have to guess which one it was.
-    state.lastAnswer = { op, ok: answer.ok === true, reason: answer.reason || "", error: answer.error || "" };
+    // Kept for `stats()`: "why did it not give the focus back?" has several different
+    // answers (already / not-ours / gone / refused / it never tried) and diagnosing a
+    // refused restore needs the helper's own fields (SetForegroundWindow's result, the
+    // Win32 error, which threads were attached) - so the whole answer is kept.
+    state.lastAnswer = { op, ...answer };
     if (answer.ok !== true) {
       // Same policy as the MCP transport: one failure parks the helper loudly for a
       // cooldown instead of retrying per call. The channel keeps working either way -

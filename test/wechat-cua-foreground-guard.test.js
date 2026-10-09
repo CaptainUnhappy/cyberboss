@@ -137,8 +137,33 @@ test("a session with an injected driver never starts a real helper", () => {
   // The offline seam exists so tests cannot type into the operator's desktop; the
   // guard must not be the thing that breaks that promise.
   const session = new CuaSession("test", { exec: () => "{}" });
-  assert.equal(session.foregroundGuardFor({ delivery_mode: "foreground" }), null);
-  assert.equal(session.foregroundGuardFor({}), null);
+  assert.equal(session.foregroundGuardFor("type_text", { delivery_mode: "foreground" }), null);
+  assert.equal(session.foregroundGuardFor("get_window_state", {}), null);
+});
+
+test("every focus-capable tool is wrapped, even when it asks to stay in the background", () => {
+  // The driver escalates a best-effort background delivery to a foreground activation
+  // on its own (measured 2026-10-06: 2 of 5 background rounds took the focus, and one
+  // round kept it). A predicate that only looked at `delivery_mode` left exactly that
+  // escalation unguarded - which is the operator's "it still holds the window and the
+  // focus for a moment after a send".
+  const guardCalls = [];
+  const guard = {
+    begin: () => { guardCalls.push("begin"); return { hwnd: 262824 }; },
+    endIfStolen: () => { guardCalls.push("end"); return true; },
+  };
+  const session = new CuaSession("test");
+  session.foregroundGuard = guard;
+  session.raw = () => ({ ok: true });
+
+  session.call("click", { pid: 4242, window_id: 999, element_token: "row" });
+  session.call("type_text", { pid: 4242, window_id: 999, element_token: "box", text: "hi", delivery_mode: "background" });
+  session.call("press_key", { pid: 4242, window_id: 999, element_token: "box", key: "return" });
+  assert.deepEqual(guardCalls, ["begin", "end", "begin", "end", "begin", "end"]);
+
+  session.call("get_window_state", { pid: 4242, window_id: 999 });
+  session.call("list_windows", {});
+  assert.equal(guardCalls.length, 6, "reads never ask for the focus");
 });
 
 test("a session with no guard still dispatches a foreground call unchanged", () => {
