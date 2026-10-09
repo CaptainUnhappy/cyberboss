@@ -24,6 +24,9 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
+
+const { readConfig } = require("../src/core/config");
+const { sendAccountText } = require("./shared-account-send");
 const os = require("node:os");
 
 const PROJECT_ROOT = path.resolve(__dirname, "..");
@@ -56,6 +59,20 @@ function parseArgs(argv) {
 }
 
 /**
+ * The CUA switch decides the transport. A config read failure must not turn a
+ * verification into a crash, so fall back to reading that one variable directly.
+ */
+function loadSendConfig() {
+  try {
+    return readConfig();
+  } catch {
+    return {
+      wechatCuaEnabled: /^(1|true|yes|on)$/i.test(String(process.env.CYBERBOSS_ENABLE_WECHAT_CUA || "").trim()),
+    };
+  }
+}
+
+/**
  * Every run drops a user-visible notice into 大号's chat, so runs are throttled.
  *
  * Measured 2026-09-22: the repair worker re-ran this after each repair attempt while
@@ -81,29 +98,6 @@ function newestVerifyReportMs() {
     return newest;
   } catch {
     return 0;
-  }
-}
-
-async function postJson(url, payload, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json; charset=utf-8" },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-    const text = await response.text();
-    let body = null;
-    try {
-      body = text ? JSON.parse(text) : null;
-    } catch {
-      body = { raw: text };
-    }
-    return { status: response.status, body };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -165,7 +159,12 @@ async function main() {
       return 2;
     }
   }
-  const bridgeBaseUrl = normalizeBaseUrl(process.env.CYBERBOSS_WEFLOW_BRIDGE_BASE_URL, "CYBERBOSS_WEFLOW_BRIDGE_BASE_URL");
+  // The bridge only exists on deployments that still run the WeFlow/UIA stack; the
+  // wechat-db/CUA cutover retired it (nothing listens on 8776). `sendAccountText`
+  // picks CUA when this deployment has it enabled, bridge otherwise, and returns the
+  // same receipt either way. See `.agents/notes/proposed/process/2026-10-09-self-check-tools-move-to-cua-transport.md`.
+  const sendConfig = loadSendConfig();
+  const bridgeBaseUrl = String(process.env.CYBERBOSS_WEFLOW_BRIDGE_BASE_URL || "").trim().replace(/\/+$/, "");
   const weflowBaseUrl = normalizeBaseUrl(process.env.CYBERBOSS_WEFLOW_BASE_URL, "CYBERBOSS_WEFLOW_BASE_URL");
   const token = requiredEnv("CYBERBOSS_WEFLOW_TOKEN");
   const talker = requiredEnv("CYBERBOSS_WEFLOW_INBOX_CHAT");
@@ -179,12 +178,25 @@ async function main() {
   const result = { runId, marker, talker, contact, bridgeBaseUrl, weflowBaseUrl, dispatched: false, replySeen: false, ok: false };
   fs.mkdirSync(STATE_DIR, { recursive: true });
 
-  const send = await postJson(`${bridgeBaseUrl}/api/send`, { contact, talker, text, timeout: 120 }, 150_000);
-  result.sendStatus = send.status;
-  result.sendBody = send.body;
-  if (send.status !== 200 || send.body?.dispatched !== true) {
-    result.detail = `bridge refused the trigger (HTTP ${send.status})`;
-    result.verify = send.body;
+  const send = await sendAccountText({
+    config: sendConfig,
+    bridgeBaseUrl,
+    talker,
+    contact,
+    // CUA opens a conversation by its LABEL, and the legacy bridge name ("yourself")
+    // is not necessarily the label the client renders; allow an explicit override and
+    // fall back to the configured contact.
+    chatLabel: String(process.env.CYBERBOSS_REPAIR_VERIFY_CUA_LABEL || contact).trim(),
+    text,
+    timeoutSeconds: 120,
+  });
+  result.transport = send.transport;
+  result.sendStatus = send.status || (send.dispatched ? 200 : 0);
+  result.sendBody = send.raw;
+  if (!send.dispatched) {
+    result.detail = `${send.transport} refused the trigger (HTTP ${result.sendStatus})`
+      + (send.verificationError ? `: ${send.verificationError}` : "");
+    result.verify = send.raw;
   } else {
     result.dispatched = true;
     // The trigger is itself an outgoing row from the same account, and its text
@@ -192,9 +204,20 @@ async function main() {
     // contains the marker" also matches the trigger: a poll that accepts that
     // reports success before the bot has answered anything. The answer must be a
     // *later* row than the one we just sent, and never the trigger text itself.
-    const triggerLocalId = Number.parseInt(String(send.body?.localId ?? ""), 10);
+    //
+    // CUA hands back a hashed dispatch id rather than a row id, so on that transport
+    // the ordering bound is unavailable and the text comparison carries the whole
+    // judgement - which is why the trigger text itself is never accepted.
+    //
+    // `Number.parseInt` is the trap here: parseInt("94648a43571e7050") is 94648, a
+    // perfectly finite number, so the "no numeric id, fall back to text" branch never
+    // fired and every CUA round trip was rejected as "no reply containing …" even
+    // though the reply row was in the chat (measured 2026-10-09). Only an all-digit id
+    // may be used as an ordering bound.
+    const triggerLocalIdText = String(send.localId || "").trim();
+    const triggerLocalId = /^\d+$/.test(triggerLocalIdText) ? Number.parseInt(triggerLocalIdText, 10) : Number.NaN;
     const triggerText = text.trim();
-    result.triggerLocalId = send.body?.localId ?? "";
+    result.triggerLocalId = send.localId || "";
     const isRepairReply = (message) => {
       if (!isOutgoingMessage(message)) return false;
       const body = messageText(message);

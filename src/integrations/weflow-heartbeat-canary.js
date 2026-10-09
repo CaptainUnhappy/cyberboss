@@ -151,16 +151,26 @@ class WeFlowHeartbeatCanary {
 
     const replyMessageKind = buildHeartbeatCanaryMessageKind("reply", candidate.runId);
     const idempotencyKey = buildHeartbeatCanaryIdempotencyKey("reply", candidate.runId);
+    // Which transport can actually deliver on this deployment. The reply must use the
+    // same write path as the trigger: a trigger sent through CUA and answered through
+    // the retired WeFlow/UIA bridge would fail after the trigger succeeded (measured
+    // 2026-10-09: nothing listens on 8776 any more). The channel adapter resolves the
+    // CUA target from `weflowTalker`/`weflowContact`.
+    const replyProvider = this.config?.wechatCuaEnabled === true ? "wechat-cua" : "weflow-uia";
     let sendResult;
     try {
       sendResult = await this.channelAdapter.sendText({
         userId: normalizeText(this.config.weflowInboxReplyUserId),
         text: manifest.replyText,
         preserveBlock: true,
-        provider: "weflow-uia",
+        provider: replyProvider,
         messageKind: replyMessageKind,
         idempotencyKey,
         weflowContact: manifest.contact,
+        // The talker stays the wxid so the reply's echo is attributable to this send
+        // (the ledger and the observed row are both keyed by wxid); the CUA writer gets
+        // the conversation LABEL separately through `weflowExactContact`, because the
+        // label-keyed `CYBERBOSS_CUA_CHAT_BY_TALKER` map cannot resolve a wxid.
         weflowTalker: manifest.talker,
         weflowExactContact: true,
       });

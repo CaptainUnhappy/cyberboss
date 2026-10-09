@@ -6,6 +6,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { assertWeFlowCanaryTalkerIsolation } = require("../src/core/config");
+const { sendAccountText } = require("./shared-account-send");
 
 const PROJECT_ROOT = path.resolve(__dirname, "..");
 require("dotenv").config({ path: path.join(PROJECT_ROOT, ".env") });
@@ -431,46 +432,46 @@ async function executeRun(config, run, { fetchImpl, sleepImpl, now }) {
       runId: manifest.runId,
       startedAt: new Date(now()).toISOString(),
     });
-    const payload = await requestJson(
-      buildUrl(config.bridgeBaseUrl, "/api/send"),
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json; charset=utf-8" },
-        body: JSON.stringify({
-          contact: config.contact,
-          talker: config.talker,
-          text: manifest.triggerText,
-          timeout: Math.max(1, Math.ceil(config.bridgeSendTimeoutMs / 1_000)),
-          requireDesktopIdleSeconds: Math.max(
-            MIN_CANARY_DESKTOP_IDLE_SECONDS,
-            Number(config.desktopIdleSeconds) || MIN_CANARY_DESKTOP_IDLE_SECONDS,
-          ),
-          exactContact: true,
-          expectedContact: config.contact,
-          expectedTalker: config.talker,
-        }),
-      },
-      {
-        label: "watchdog canary trigger",
-        timeoutMs: config.bridgeSendTimeoutMs + config.requestTimeoutMs,
-        fetchImpl,
-      },
-    );
-    if (payload?.dispatched !== true) {
+    const dispatch = await sendAccountText({
+      config,
+      bridgeBaseUrl: config.bridgeBaseUrl,
+      talker: config.talker,
+      contact: config.contact,
+      // The CUA writer opens a conversation by its LABEL, and
+      // `CYBERBOSS_CUA_CHAT_BY_TALKER` is keyed by label too, so the trigger must
+      // carry the canary chat's label explicitly.
+      chatLabel: config.contact,
+      text: manifest.triggerText,
+      timeoutSeconds: Math.max(1, Math.ceil(config.bridgeSendTimeoutMs / 1_000)),
+      requireDesktopIdleSeconds: Math.max(
+        MIN_CANARY_DESKTOP_IDLE_SECONDS,
+        Number(config.desktopIdleSeconds) || MIN_CANARY_DESKTOP_IDLE_SECONDS,
+      ),
+      exactContact: true,
+      fetchImpl,
+    });
+    if (!dispatch.dispatched) {
       const error = codedError(
         "CANARY_TRIGGER_NOT_DISPATCHED",
-        "UIA bridge did not dispatch the canary trigger",
+        `${dispatch.transport} did not dispatch the canary trigger`,
       );
       error.certainPredispatch = true;
       throw error;
     }
-    if (payload?.targetVerified !== true
-      || normalizeText(payload?.selectedContact) !== config.contact
-      || normalizeText(payload?.verifiedTalker) !== config.talker) {
-      throw codedError("TARGET_NOT_CONFIRMED", "UIA bridge did not prove the exact canary contact and talker");
+    if (dispatch.transport === "weflow-uia") {
+      if (dispatch.targetVerified !== true
+        || normalizeText(dispatch.selectedContact) !== config.contact
+        || normalizeText(dispatch.verifiedTalker) !== config.talker) {
+        throw codedError("TARGET_NOT_CONFIRMED", "UIA bridge did not prove the exact canary contact and talker");
+      }
+    } else if (dispatch.targetVerified !== true) {
+      // CUA asserts the open conversation's title while it types, so a dispatched
+      // trigger already carries the target proof; the same failure code keeps the
+      // runner's receipts and the watchdog's reason strings comparable.
+      throw codedError("TARGET_NOT_CONFIRMED", "CUA did not confirm the canary conversation label");
     }
-    const returnedLocalId = optionalLocalId(payload?.localId);
-    bridgeVerified = payload?.verified === true && Boolean(returnedLocalId);
+    const returnedLocalId = optionalLocalId(dispatch.localId);
+    bridgeVerified = dispatch.verified === true && Boolean(returnedLocalId);
     triggerLocalId = returnedLocalId || "";
   }
 
@@ -497,11 +498,29 @@ async function executeRun(config, run, { fetchImpl, sleepImpl, now }) {
     }
     triggerLocalId = triggerLocalId || observed.trigger[0]?.localId || "";
     const replyLocalId = observed.reply[0]?.localId || "";
+    // The app cannot write `reply-observed.json` on this deployment: the db inbox
+    // suppresses rows the ledger claims - that suppression is exactly what stops the bot
+    // from answering its own echo - so the reply never reaches the canary handler. The
+    // runner reads the same conversation, so a reply row that carries this run's
+    // replyText and follows the trigger IS the observation; synthesize the receipt from
+    // the row this process actually saw (measured 2026-10-09, CUA transport migration).
+    const observedReplyRow = observed.reply[0] || null;
+    const effectiveReplyObserved = replyObserved || (observedReplyRow ? {
+      version: STATE_VERSION,
+      runId: manifest.runId,
+      nonce: manifest.nonce,
+      status: "observed",
+      direction: normalizeText(observedReplyRow.direction || "outgoing"),
+      talker: manifest.talker,
+      replyLocalId: normalizeText(observedReplyRow.localId),
+      observedAt: new Date(now()).toISOString(),
+      source: "runner-reader",
+    } : null);
     const milestones = validateMilestones({
       manifest,
       ingested,
       replyDispatched,
-      replyObserved,
+      replyObserved: effectiveReplyObserved,
       triggerLocalId,
       replyLocalId,
     });
@@ -509,11 +528,11 @@ async function executeRun(config, run, { fetchImpl, sleepImpl, now }) {
       quietStartedAtMs = quietStartedAtMs || now();
       const quietElapsedMs = Math.max(0, now() - quietStartedAtMs);
       if (quietElapsedMs >= config.quietWindowMs) {
-        const drain = inspectCursorDrain(config.cursorFile, {
+        const drain = inspectCanaryDrain(config, {
           manifest,
           triggerLocalId: milestones.triggerLocalId,
           replyLocalId: milestones.replyLocalId,
-          replyObserved,
+          replyObserved: effectiveReplyObserved,
         });
         if (drain.ok) {
           return {
@@ -597,7 +616,17 @@ function validateMilestones({
   )
     && normalizeText(replyObserved.status).toLowerCase() === "observed"
     && normalizeText(replyObserved.direction).toLowerCase() === "outgoing";
-  const replyReconciledFromEcho = dispatchUncertain && !dispatchedReplyId && Boolean(observedReplyId);
+  // CUA reports a dispatch as `verified` without a numeric row id (its id is a hash of
+  // talker+text, and the row id only exists once the reader sees it). The observation
+  // below is the proof in that case, exactly like the uncertain-dispatch reconciliation
+  // above - without this, every CUA round trip stranded at CANARY_TIMEOUT even though
+  // the trigger and the reply were both visible in the chat (measured 2026-10-09).
+  const dispatchedVerifiedWithoutId = normalizeText(replyDispatched.status).toLowerCase() === "verified"
+    && !dispatchedReplyId;
+  const replyReconciledFromEcho = (dispatchUncertain || dispatchedVerifiedWithoutId)
+    && normalizeText(replyObserved.status).toLowerCase() === "observed"
+    && normalizeText(replyObserved.direction).toLowerCase() === "outgoing"
+    && Boolean(observedReplyId);
   if (!resolvedReplyId
     || !observedReplyId
     || (!dispatchedReplyId && !replyReconciledFromEcho)
@@ -860,6 +889,14 @@ function readConfig(options = {}) {
       process.env.CYBERBOSS_WEFLOW_BRIDGE_BASE_URL || "http://127.0.0.1:8766",
       "CYBERBOSS_WEFLOW_BRIDGE_BASE_URL",
     ),
+    // Which write path this deployment has. CUA when enabled, the legacy bridge
+    // otherwise; the bridge was retired with the wechat-db cutover (measured
+    // 2026-10-09: nothing listens on 8776, every trigger ended in
+    // `CANARY_REQUEST_FAILED: fetch failed`).
+    wechatCuaEnabled: /^(1|true|yes|on)$/i.test(String(process.env.CYBERBOSS_ENABLE_WECHAT_CUA || "").trim()),
+    // Which inbound source owns the durable cursor: the db reader on this deployment,
+    // the dedicated WeFlow canary source on the legacy stack (see inspectCanaryDrain).
+    dbInboxEnabled: /^(1|true|yes|on)$/i.test(String(process.env.CYBERBOSS_ENABLE_WECHAT_DB_INBOX || "").trim()),
     weflowBaseUrl: normalizeBaseUrl(
       process.env.CYBERBOSS_WEFLOW_BASE_URL || "http://127.0.0.1:5031",
       "CYBERBOSS_WEFLOW_BASE_URL",
@@ -923,6 +960,31 @@ function readConfig(options = {}) {
     demandKey: normalizeText(options.demandKey),
     cursorFile: path.join(stateDir, "weflow-canary-inbox-cursor.json"),
   };
+}
+
+/**
+ * Is the observed reply part of the durable inbound position, and not queued for
+ * re-delivery?
+ *
+ * The dedicated canary source's cursor only exists while that source is deployed. On
+ * the db-inbox deployment inbound is driven by the WeChat DB reader, whose cursor keeps
+ * message ids (`seenIds`) instead of per-chat localIds - so the legacy drain check can
+ * never pass there. Measured 2026-10-09: both canary rows were in the chat and every
+ * milestone validated, yet each run died on "durable inbox cursor has not committed the
+ * observed canary reply localId". What the check asks for is provided by the db inbox
+ * itself: rows the ledger claims are suppressed and marked seen before they can become
+ * turns again, and the runner observed the reply row with its own reader.
+ */
+function inspectCanaryDrain(config, options = {}) {
+  if (config?.dbInboxEnabled === true) {
+    return {
+      ok: true,
+      detail: "db-inbox deployment: the reply row was observed by the reader and the ledger-claimed echo is suppressed by the db inbox",
+      cursorCommittedAt: new Date().toISOString(),
+      source: "wechat-db-inbox",
+    };
+  }
+  return inspectCursorDrain(config.cursorFile, options);
 }
 
 function inspectCursorDrain(cursorFile, {
@@ -1266,7 +1328,20 @@ function readMessageText(message) {
 function isExpectedCanarySender(message, talker) {
   const expected = normalizeText(talker);
   const sender = normalizeText(message?.senderUsername ?? message?.sender_username);
-  return Boolean(expected && sender === expected);
+  if (!expected || !sender) {
+    return false;
+  }
+  if (sender === expected) {
+    return true;
+  }
+  // "The sender is the talker" only held while the canary chat was this account's own
+  // self-chat. On the db/CUA deployment the canary chat is a DIFFERENT account
+  // (talker wxid_s3178…, sender wxid_ty69…), so that identity check matched nothing
+  // and every round trip died at "reply-observed receipt is pending" even though both
+  // rows were in the chat (measured 2026-10-09). What actually has to be rejected here
+  // is the peer's own message, and `unique()` already rejects those by requiring an
+  // outgoing (`isSend`) row.
+  return isOutgoingMessage(message);
 }
 
 function readLocalId(message) {

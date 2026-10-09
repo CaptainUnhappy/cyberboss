@@ -110,6 +110,13 @@ function createWeixinChannelAdapter(config, { weflowMessageLedger = null } = {})
           text: deliveryChunk,
           talker: weflowTalker || weflowContact || userId,
           contact: weflowContact,
+          // A caller that knows the conversation's exact LABEL hands it over instead of
+          // relying on the label-keyed `CYBERBOSS_CUA_CHAT_BY_TALKER` map: that map is
+          // keyed by label, so a wxid talker cannot be resolved through it. Keeping the
+          // wxid as `talker` is what preserves ledger attribution of the reply echo -
+          // sending the label as the talker made the observed row unattributable and
+          // starved the canary's `reply-observed` receipt (measured 2026-10-09).
+          chatLabel: weflowExactContact ? weflowContact : "",
           messageKind,
           idempotencyKey: chunkIdempotencyKey,
           messageLedger: weflowMessageLedger,

@@ -19,7 +19,7 @@ const NONCE = "0123456789abcdef01234567";
 const TALKER = "wxid_fixture_self";
 const CONTACT = "Azzy";
 
-function createHarness(t, { expired = false } = {}) {
+function createHarness(t, { expired = false, cua = false } = {}) {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "cyberboss-heartbeat-canary-"));
   t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
   const nowMs = Date.parse("2026-08-28T12:00:00.000Z");
@@ -70,6 +70,7 @@ function createHarness(t, { expired = false } = {}) {
       weflowCanaryChat: TALKER,
       weflowCanaryDisplayName: CONTACT,
       weflowInboxReplyUserId: "fixture-user",
+      ...(cua ? { wechatCuaEnabled: true } : {}),
     },
     channelAdapter,
     messageLedger,
@@ -132,6 +133,34 @@ test("valid same-account canary bypasses the model and dispatches exactly one id
   assert.equal(dispatched.version, 1);
   assert.equal(dispatched.runId, RUN_ID);
   assert.equal(dispatched.replyLocalId, "202");
+});
+
+test("the canary reply follows the trigger onto the CUA write path", async (t) => {
+  // Regression context: the WeFlow UIA bridge was retired with the wechat-db/CUA
+  // cutover. A trigger sent through CUA and answered through the bridge would fail
+  // *after* the trigger succeeded, leaving the canary red forever.
+  const fixture = createHarness(t, { cua: true });
+  const result = await fixture.canary.handleObservedMessage({
+    message: {
+      id: "trigger-cua-1",
+      localId: 301,
+      direction: "outgoing",
+      text: fixture.triggerText,
+      receivedAt: new Date(fixture.nowMs - 100).toISOString(),
+    },
+    classification: { origin: "self_manual", matched: false },
+    talker: TALKER,
+  });
+
+  assert.equal(result.handled, true);
+  assert.equal(result.status, "reply_dispatched");
+  assert.equal(fixture.sends.length, 1);
+  assert.equal(fixture.sends[0].provider, "wechat-cua");
+  // The wxid stays the talker (ledger attribution of the reply echo depends on it);
+  // the CUA writer gets the conversation label separately via weflowExactContact.
+  assert.equal(fixture.sends[0].weflowTalker, TALKER);
+  assert.equal(fixture.sends[0].weflowContact, CONTACT);
+  assert.equal(fixture.sends[0].weflowExactContact, true);
 });
 
 test("ledger-owned canary reply echo is recorded and consumed without a second reply", async (t) => {
