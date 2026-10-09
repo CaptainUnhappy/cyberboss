@@ -140,6 +140,13 @@ $WeFlowCanaryConfigured = -not [string]::IsNullOrWhiteSpace($WeFlowCanaryChat) `
 $WeFlowCanaryTargetConflict = $WeFlowCanaryConfigured `
   -and -not [string]::IsNullOrWhiteSpace($WeFlowInboxChat) `
   -and $WeFlowCanaryChat.Trim() -ieq $WeFlowInboxChat.Trim()
+# Single source of truth for "the app-side WeFlow inbox reader is part of this
+# deployment". Both WeFlow cursors (main + canary) are written by that reader, so
+# when it is disabled - inbound moved to the direct WeChat DB reader on
+# 2026-10-08 - they stop advancing by design and every check that requires them
+# becomes permanently unsatisfiable. The reader health check below already gates
+# on this flag; the cursor checks must use the same one.
+$WeFlowInboxRequired = (Get-ProjectEnvValue -Name "CYBERBOSS_ENABLE_WEFLOW_INBOX") -match "^(?i:1|true|yes|on)$"
 $ModelCanaryEnabledText = Get-ProjectEnvValue -Name "CYBERBOSS_ENABLE_WEFLOW_MODEL_CANARY"
 $ModelCanaryEnabled = $ModelCanaryEnabledText -match "^(?i:1|true|yes|on)$"
 $CanaryCursorStartupGraceSecondsText = Get-ProjectEnvValue -Name "CYBERBOSS_WATCHDOG_CANARY_CURSOR_STARTUP_GRACE_SECONDS"
@@ -745,8 +752,7 @@ function Get-WeFlowFunctionalHealth {
     return $result
   }
 
-  $inboxEnabled = (Get-ProjectEnvValue -Name "CYBERBOSS_ENABLE_WEFLOW_INBOX") -match "^(?i:1|true|yes|on)$"
-  if (-not $inboxEnabled) {
+  if (-not $WeFlowInboxRequired) {
     $result.messagesReady = $true
     $result.ready = $true
     return $result
@@ -1007,18 +1013,24 @@ function Get-CombinedInboxQueueHealth {
     [bool]$ServiceAlive = $false,
     [double]$ServiceUptimeSeconds = -1,
     [int]$StaleAfterSeconds = $InboxPendingStaleSeconds,
-    [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
+    [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow,
+    # Both cursors belong to the app-side WeFlow inbox reader; when that reader is
+    # disabled they cannot advance, so requiring them would report a queue that can
+    # never drain. The default keeps every historical caller contract intact; the
+    # live snapshot passes the configured value from $WeFlowInboxRequired.
+    [bool]$WeFlowInboxRequired = $true
   )
 
   $main = Get-InboxQueueHealth -Path $MainPath -StaleAfterSeconds $StaleAfterSeconds -Now $Now
   $main = Set-InboxCursorMissingPolicy `
     -Health $main `
-    -Required $true `
+    -Required $WeFlowInboxRequired `
     -ServiceAlive $ServiceAlive `
     -ServiceUptimeSeconds $ServiceUptimeSeconds `
     -StartupGraceSeconds $OutgoingPollStaleSeconds `
     -QueueName "main"
 
+  $canaryRequired = [bool]($CanaryConfigured -and $WeFlowInboxRequired)
   $canary = Get-InboxQueueHealth `
     -Path $CanaryPath `
     -StaleAfterSeconds $StaleAfterSeconds `
@@ -1027,7 +1039,7 @@ function Get-CombinedInboxQueueHealth {
     -ExpectedTalker $ExpectedCanaryTalker
   $canary = Set-InboxCursorMissingPolicy `
     -Health $canary `
-    -Required $CanaryConfigured `
+    -Required $canaryRequired `
     -ServiceAlive $ServiceAlive `
     -ServiceUptimeSeconds $ServiceUptimeSeconds `
     -StartupGraceSeconds $CanaryCursorStartupGraceSeconds `
@@ -1035,8 +1047,12 @@ function Get-CombinedInboxQueueHealth {
 
   $mainView = [pscustomobject]$main
   $canaryView = [pscustomobject]$canary
-  $requiredQueues = @($mainView)
-  if ($CanaryConfigured) { $requiredQueues += $canaryView }
+  # A retired cursor is still reported per queue, but it is never counted as
+  # required work: a phantom pending backlog would keep the canary's
+  # durable-backlog demand branch (and its repair gate) alive forever.
+  $requiredQueues = @()
+  if ($WeFlowInboxRequired) { $requiredQueues += $mainView }
+  if ($canaryRequired) { $requiredQueues += $canaryView }
   $pendingCount = [int](($requiredQueues | Measure-Object -Property pendingCount -Sum).Sum)
   $oldest = @($requiredQueues | Where-Object { $null -ne $_.oldestAgeSeconds } | Sort-Object -Property @{ Expression = { [long]$_.oldestAgeSeconds }; Descending = $true }) | Select-Object -First 1
   $lagValues = @($requiredQueues | ForEach-Object { $_.outgoingPoll.lagSeconds } | Where-Object { $null -ne $_ })
@@ -3087,7 +3103,8 @@ function Get-HealthSnapshot {
   $sourceName = if ($sendSource.Ok) { [string]$sendSource.Body.send_source } else { "" }
   $inboxQueue = Get-CombinedInboxQueueHealth `
     -ServiceAlive $bridgeAlive `
-    -ServiceUptimeSeconds $bridgeUptimeSeconds
+    -ServiceUptimeSeconds $bridgeUptimeSeconds `
+    -WeFlowInboxRequired $WeFlowInboxRequired
   $pendingInbound = Get-PendingInboundQueueHealth
   $deferredReplies = Get-DeferredReplyQueueHealth
   $replyObligations = Get-ReplyObligationHealth

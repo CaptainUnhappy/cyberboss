@@ -647,6 +647,64 @@ test("combined inbox health keeps main pending metrics and detects a stale light
   assert.equal(result.mismatch.canary.outgoingPoll.healthy, false);
 });
 
+test("a disabled WeFlow inbox reader retires both cursors instead of reporting a backlog that cannot drain", {
+  skip: process.platform !== "win32",
+}, (t) => {
+  const stateDir = tempDir(t);
+  const mainPath = path.join(stateDir, "weflow-inbox-cursor.json");
+  const canaryPath = path.join(stateDir, "weflow-canary-inbox-cursor.json");
+  const now = "2026-08-28T12:00:00.000Z";
+  const stale = "2026-08-20T11:00:00.000Z";
+  const staleTimestamp = Math.floor(Date.parse(stale) / 1000);
+  fs.writeFileSync(mainPath, JSON.stringify({
+    version: 7,
+    pendingEvents: [{
+      key: "message.new:stale",
+      push: { timestamp: staleTimestamp },
+    }],
+    outgoingPollCursor: {
+      polledThrough: staleTimestamp,
+      backfillActive: false,
+      stallAttempt: 0,
+      retryNotBefore: "",
+    },
+  }), "utf8");
+  fs.writeFileSync(canaryPath, JSON.stringify({
+    version: 1,
+    talker: "wxid_fixture_self",
+    lastLocalId: "2",
+    seenIdentities: ["local:1", "local:2"],
+    updatedAt: stale,
+    lastPolledAt: stale,
+  }), "utf8");
+  const mtime = new Date(stale);
+  fs.utimesSync(mainPath, mtime, mtime);
+  fs.utimesSync(canaryPath, mtime, mtime);
+
+  const result = invokeLibrary([
+    `$required=Get-CombinedInboxQueueHealth -MainPath ${psQuote(mainPath)} -CanaryPath ${psQuote(canaryPath)} -CanaryConfigured $true -ExpectedCanaryTalker 'wxid_fixture_self' -ServiceAlive $true -ServiceUptimeSeconds 300 -StaleAfterSeconds 300 -Now ([DateTimeOffset]::Parse('${now}'));`,
+    `$retired=Get-CombinedInboxQueueHealth -MainPath ${psQuote(mainPath)} -CanaryPath ${psQuote(canaryPath)} -CanaryConfigured $true -ExpectedCanaryTalker 'wxid_fixture_self' -ServiceAlive $true -ServiceUptimeSeconds 300 -StaleAfterSeconds 300 -WeFlowInboxRequired $false -Now ([DateTimeOffset]::Parse('${now}'));`,
+    "$value=[ordered]@{required=$required;retired=$retired};$value | ConvertTo-Json -Depth 8 -Compress",
+  ].join(" "), stateDir);
+
+  // Reader enabled: the stale backlog is a real fault and keeps the phantom count.
+  assert.equal(result.required.healthy, false);
+  assert.equal(result.required.pendingCount, 1);
+  assert.equal(result.required.reason, "main_stale_pending_event");
+
+  // Reader disabled: both cursors retire - healthy, nothing counted, and no
+  // durable backlog for the canary demand branch to chase.
+  assert.equal(result.retired.healthy, true);
+  assert.equal(result.retired.pendingCount, 0);
+  assert.equal(result.retired.oldestAgeSeconds, null);
+  assert.equal(result.retired.reason, "");
+  assert.equal(result.retired.outgoingPoll.ready, true);
+  assert.equal(result.retired.main.configured, false);
+  assert.equal(result.retired.main.reason, "disabled");
+  assert.equal(result.retired.canary.configured, false);
+  assert.equal(result.retired.canary.reason, "disabled");
+});
+
 test("a configured canary cursor has startup grace, then becomes a repairable inbox fault", {
   skip: process.platform !== "win32",
 }, (t) => {
