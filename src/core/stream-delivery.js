@@ -774,6 +774,34 @@ class StreamDelivery {
         }
         return;
       }
+      // `dispatched: true` is the desktop channel's own delivery evidence: the composer
+      // let the text go, which for CUA means the message is in the chat. The preview
+      // row that `verified` is computed from is a CONFIDENCE signal, not the verdict -
+      // measured 2026-10-09 on the live channel, a long reply was typed, sent, emptied
+      // the composer and showed up in WeChat's own database, while the preview check
+      // said "not confirmed". Recording that as an uncertain FAILURE was wrong twice
+      // over: the obligation store listed a delivered reply as terminal-failed (the
+      // operator reads that as "the bot did not send"), and nothing would ever retry a
+      // reply the user had already received. So: dispatch wins; the missing
+      // confirmation is said out loud instead.
+      if (outcome.status === "sent" && outcome.result?.dispatched === true) {
+        if (outcome.result?.verified !== true) {
+          console.warn(
+            `[cyberboss] reply dispatched but the preview row did not confirm it; recorded as delivered `
+            + `thread=${state.threadId} user=${payload.userId}`
+          );
+        }
+        try {
+          await this.invokeReplyLifecycle(this.onReplyDeliveryVerified, state, {
+            localId,
+            verifiedAt: normalizeText(outcome.result?.verifiedAt),
+          }, { propagate: true });
+        } catch (error) {
+          error.deliveryUncertain = true;
+          throw error;
+        }
+        return;
+      }
       const resultWasCertainlyNotDispatched = outcome.result?.uncertain === false
         && outcome.result?.verified !== true;
       const dispatchFailure = new Error("the desktop send did not dispatch and nothing was typed");

@@ -856,6 +856,99 @@ test("uncertain WeChat CUA failure is never deferred", async () => {
   assert.deepEqual(deferred, []);
 });
 
+test("a dispatched but unconfirmed CUA reply is recorded as delivered, not failed", async () => {
+  // Measured live on 2026-10-09: a long reply was typed, sent, emptied WeChat's
+  // composer and showed up in WeChat's own database, while the preview row that
+  // `verified` is computed from never confirmed it. Recording that as an uncertain
+  // FAILURE listed a delivered reply as terminal-failed (the operator reads that as
+  // "the bot did not send") and left it out of every retry path.
+  const lifecycle = [];
+  const deferred = [];
+  const { sent, streamDelivery } = createHarness({
+    async sendText(payload) {
+      sent.push(payload);
+      // The desktop provider's own dispatch evidence: the composer let the text go.
+      return { dispatched: true, verified: false, localId: "77", verificationError: "preview row did not carry the text" };
+    },
+    async onReplyDeliveryVerified(payload) { lifecycle.push(["verified", payload]); },
+    async onReplyDeliveryFailed(payload) { lifecycle.push(["failed", payload]); },
+  });
+  streamDelivery.onDeferredSystemReply = async (payload) => {
+    deferred.push(payload);
+  };
+  streamDelivery.queueReplyTargetForThread("thread-cua-unverified", {
+    userId: "柳毓琳",
+    contextToken: "",
+    provider: "wechat-cua",
+    replyObligationId: `reply-obligation:${"f".repeat(64)}`,
+  });
+
+  await streamDelivery.handleRuntimeEvent({
+    type: "runtime.turn.started",
+    payload: { threadId: "thread-cua-unverified", turnId: "turn-cua-unverified" },
+  });
+  await streamDelivery.handleRuntimeEvent({
+    type: "runtime.reply.completed",
+    payload: {
+      threadId: "thread-cua-unverified",
+      turnId: "turn-cua-unverified",
+      itemId: "final-unverified",
+      text: "一条很长的回复",
+      phase: "final_answer",
+    },
+  });
+  await streamDelivery.handleRuntimeEvent({
+    type: "runtime.turn.completed",
+    payload: { threadId: "thread-cua-unverified", turnId: "turn-cua-unverified" },
+  });
+
+  assert.equal(sent.length, 1, "the reply was sent exactly once");
+  assert.deepEqual(deferred, [], "a delivered reply is never deferred");
+  assert.deepEqual(lifecycle.map(([kind]) => kind), ["verified"], "dispatch wins over the preview check");
+  assert.equal(lifecycle[0][1].localId, "77");
+});
+
+test("a CUA result that never dispatched is still a failure, not a delivery", async () => {
+  // The other half of the guard: `dispatched:false` must not be washed into
+  // "delivered" by the change above.
+  const lifecycle = [];
+  const { streamDelivery } = createHarness({
+    async sendText() {
+      return { dispatched: false, verified: false, localId: "", uncertain: true, verificationError: "nothing left the composer" };
+    },
+    async onReplyDeliveryVerified(payload) { lifecycle.push(["verified", payload]); },
+    async onReplyDeliveryFailed(payload) { lifecycle.push(["failed", payload]); },
+  });
+  streamDelivery.onDeferredSystemReply = async () => {};
+  streamDelivery.queueReplyTargetForThread("thread-cua-not-dispatched", {
+    userId: "柳毓琳",
+    contextToken: "",
+    provider: "wechat-cua",
+    replyObligationId: `reply-obligation:${"0".repeat(64)}`,
+  });
+
+  await streamDelivery.handleRuntimeEvent({
+    type: "runtime.turn.started",
+    payload: { threadId: "thread-cua-not-dispatched", turnId: "turn-cua-not-dispatched" },
+  });
+  await streamDelivery.handleRuntimeEvent({
+    type: "runtime.reply.completed",
+    payload: {
+      threadId: "thread-cua-not-dispatched",
+      turnId: "turn-cua-not-dispatched",
+      itemId: "final-not-dispatched",
+      text: "没发出去",
+      phase: "final_answer",
+    },
+  });
+  await streamDelivery.handleRuntimeEvent({
+    type: "runtime.turn.completed",
+    payload: { threadId: "thread-cua-not-dispatched", turnId: "turn-cua-not-dispatched" },
+  });
+
+  assert.deepEqual(lifecycle.map(([kind]) => kind), ["failed"]);
+});
+
 test("a certain not-dispatched RESULT is deferred, not just recorded", async () => {
   // Measured live on 2026-10-02, twice: the CUA client reports a failed send as a
   // RESULT (`dispatched:false`, `uncertain:false`), not as a throw. That branch only
