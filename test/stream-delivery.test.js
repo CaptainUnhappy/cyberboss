@@ -868,7 +868,9 @@ test("a dispatched but unconfirmed CUA reply is recorded as delivered, not faile
     async sendText(payload) {
       sent.push(payload);
       // The desktop provider's own dispatch evidence: the composer let the text go.
-      return { dispatched: true, verified: false, localId: "77", verificationError: "preview row did not carry the text" };
+      // The id is the CUA shape (a content hash), not a number: a digits-only
+      // normalizer used to empty it, which is why the obligation was stored without it.
+      return { dispatched: true, verified: false, localId: "a1b2c3d4e5f60718", verificationError: "preview row did not carry the text" };
     },
     async onReplyDeliveryVerified(payload) { lifecycle.push(["verified", payload]); },
     async onReplyDeliveryFailed(payload) { lifecycle.push(["failed", payload]); },
@@ -905,7 +907,7 @@ test("a dispatched but unconfirmed CUA reply is recorded as delivered, not faile
   assert.equal(sent.length, 1, "the reply was sent exactly once");
   assert.deepEqual(deferred, [], "a delivered reply is never deferred");
   assert.deepEqual(lifecycle.map(([kind]) => kind), ["verified"], "dispatch wins over the preview check");
-  assert.equal(lifecycle[0][1].localId, "77");
+  assert.equal(lifecycle[0][1].localId, "a1b2c3d4e5f60718", "the CUA content-derived id reaches the obligation");
 });
 
 test("a CUA result that never dispatched is still a failure, not a delivery", async () => {

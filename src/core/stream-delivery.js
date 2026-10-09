@@ -1,6 +1,7 @@
 const crypto = require("crypto");
 const { sanitizeProtocolLeakText } = require("../adapters/runtime/codex/protocol-leak-monitor");
 const { buildReplyDeliveryIdempotencyKey } = require("./reply-obligation-store");
+const { normalizeDeliveryLocalId } = require("./delivery-local-id");
 const { MODEL_CANARY_DELIVERY_POLICY } = require("../integrations/weflow-model-canary");
 
 const CURRENT_REPLY_HEADER = "===== 本轮模型回复 =====";
@@ -675,7 +676,7 @@ class StreamDelivery {
 
       try {
         const result = await this.channelAdapter.sendFile(payload);
-        const localId = normalizePositiveIntegerText(result?.localId);
+        const localId = normalizeDeliveryLocalId(result?.localId);
         if (result?.verified === true && localId) {
           await this.invokeReplyLifecycle(this.onReplyDeliveryVerified, state, {
             localId,
@@ -758,7 +759,7 @@ class StreamDelivery {
         });
         return;
       }
-      const localId = normalizePositiveIntegerText(outcome.result?.localId);
+      const localId = normalizeDeliveryLocalId(outcome.result?.localId);
       if (outcome.status === "sent" && outcome.result?.verified === true && localId) {
         try {
           await this.invokeReplyLifecycle(this.onReplyDeliveryVerified, state, {

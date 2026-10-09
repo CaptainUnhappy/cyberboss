@@ -83,7 +83,7 @@ Status: implemented
 
 离线闸门同批复跑：`npm run check` 0、`verify-notes` 61 篇全绿、五套测试 114 例全绿。
 
-两条**已知残留**（都不影响"发出去"这件事，但记在这里）：① 草稿落盘时机（见上）；② CUA 的 local id 是字符串，被流层的"正整数"过滤掉，所以 CUA 回复验收入账时 `localId` 为空——账本少一个可对账的 id，达标判定不受影响。
+两条当时记下的**残留**：① 草稿落盘时机 —— 2026-10-09 已修（见上）；② CUA 的 local id 是字符串、被各层的"正整数"过滤掉，所以 CUA 回复入账时 `localId` 为空 —— **2026-10-09 已修**，见 [送达 localId 不再假设"一定是数字"](2026-10-09-cua-local-id-and-opaque-delivery-ids.md)。
 
 ## Alternatives considered
 

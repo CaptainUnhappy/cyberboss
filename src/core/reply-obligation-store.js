@@ -3,6 +3,8 @@ const DESKTOP_PROVIDERS = new Set(["weflow-uia", "wechat-cua", "wechat-db"]);
 const fs = require("fs");
 const path = require("path");
 
+const { normalizeDeliveryLocalId } = require("./delivery-local-id");
+
 const STORE_VERSION = 1;
 const DEFAULT_NO_REPLY_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_RETENTION_MS = 7 * 24 * 60 * 60_000;
@@ -214,7 +216,7 @@ class ReplyObligationStore {
       at: verifiedAt,
       mutate(entry, now) {
         entry.deliveryVerifiedAt = now;
-        entry.deliveryLocalId = normalizePositiveIntegerText(localId);
+        entry.deliveryLocalId = normalizeDeliveryLocalId(localId);
         entry.deliveryCertainty = "certain";
         entry.lastError = "";
       },
@@ -331,14 +333,14 @@ class ReplyObligationStore {
       });
       if (!ledgerEntry) continue;
       const status = normalizeText(ledgerEntry.status).toLowerCase();
-      if (status === "verified" && normalizePositiveIntegerText(ledgerEntry.localId)) {
+      if (status === "verified" && normalizeDeliveryLocalId(ledgerEntry.localId)) {
         if (terminalUncertain) {
           if (!isLateVerifiedLedgerProof(obligation, ledgerEntry)) continue;
           const verifiedAt = normalizeOptionalIsoTime(
             ledgerEntry.verifiedAt || ledgerEntry.updatedAt
           );
           obligation.deliveryVerifiedAt = verifiedAt;
-          obligation.deliveryLocalId = normalizePositiveIntegerText(ledgerEntry.localId);
+          obligation.deliveryLocalId = normalizeDeliveryLocalId(ledgerEntry.localId);
           obligation.deliveryCertainty = "certain";
           obligation.lastError = "";
           terminateEntry(obligation, "verified", this.isoNow());
@@ -579,7 +581,7 @@ function normalizeEntry(raw) {
     deliveryAttemptCount: normalizeNonNegativeInteger(raw.deliveryAttemptCount),
     deliveryIdempotencyKey: normalizeText(raw.deliveryIdempotencyKey),
     deliveryVerifiedAt: normalizeOptionalIsoTime(raw.deliveryVerifiedAt),
-    deliveryLocalId: normalizePositiveIntegerText(raw.deliveryLocalId),
+    deliveryLocalId: normalizeDeliveryLocalId(raw.deliveryLocalId),
     deliveryCertainty: ["unknown", "certain", "certain_not_dispatched", "uncertain"].includes(normalizeText(raw.deliveryCertainty))
       ? normalizeText(raw.deliveryCertainty)
       : "unknown",
@@ -601,7 +603,7 @@ function isLateVerifiedLedgerProof(obligation, ledgerEntry) {
   if (!obligation || !ledgerEntry || ledgerEntry.uncertain !== false) return false;
   if (normalizeText(ledgerEntry.idempotencyKey) !== obligation.deliveryIdempotencyKey) return false;
   if (normalizeText(ledgerEntry.talker) !== obligation.talker) return false;
-  if (!normalizePositiveIntegerText(ledgerEntry.localId)) return false;
+  if (!normalizeDeliveryLocalId(ledgerEntry.localId)) return false;
   // The ledger hashes the NFKC/whitespace-normalized payload while the
   // obligation stores the raw runtime text hash. The exact durable
   // idempotency claim is therefore the cross-store identity; requiring the two

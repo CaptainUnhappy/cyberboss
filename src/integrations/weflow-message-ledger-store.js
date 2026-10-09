@@ -2,6 +2,8 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 
+const { normalizeDeliveryLocalId } = require("../core/delivery-local-id");
+
 const DEFAULT_MATCH_WINDOW_MS = 120_000;
 const DEFAULT_UNCERTAIN_MATCH_WINDOW_MS = 15 * 60_000;
 const DEFAULT_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
@@ -631,16 +633,10 @@ function normalizeLocalId(value) {
   if (value === undefined || value === null) {
     return "";
   }
-  const text = String(value).trim();
-  if (!/^\d+$/.test(text)) {
-    return "";
-  }
-  try {
-    const parsed = BigInt(text);
-    return parsed > 0n ? parsed.toString() : "";
-  } catch {
-    return "";
-  }
+  // Numeric ids stay numeric (BigInt-normalized for equality); the CUA channel's
+  // content-derived id is an opaque token and must survive here too, or the ledger row
+  // for a desktop send can never be tied back to the obligation that produced it.
+  return normalizeDeliveryLocalId(value);
 }
 
 function firstValidLocalId(...values) {

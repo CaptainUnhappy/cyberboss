@@ -215,6 +215,88 @@ test("a late verified ledger echo reconciles the same terminal uncertain deliver
   assert.equal(store.snapshot().summary.attentionRequiredCount, 0);
 });
 
+test("a CUA content-derived id survives the obligation store, including a reload", () => {
+  // The CUA channel has no server id: `localIdFor` derives one from content
+  // (`sha256(talker\0text\0attempt)` cut to 16 hex chars). A digits-only normalizer
+  // silently emptied it, so a fully verified desktop reply was stored with no id at
+  // all. That is what this pins down.
+  let nowMs = Date.parse("2026-10-09T08:00:00.000Z");
+  const { filePath, store } = fixture({ now: () => nowMs });
+  const obligation = beginFixture(store).entry;
+  const cuaLocalId = "a1b2c3d4e5f60718";
+  nowMs += 1_000;
+  store.markVerified(obligation.id, { localId: cuaLocalId });
+
+  assert.equal(store.get(obligation.id).deliveryLocalId, cuaLocalId);
+  assert.equal(JSON.parse(fs.readFileSync(filePath, "utf8")).obligations[0].deliveryLocalId, cuaLocalId);
+
+  const restarted = new ReplyObligationStore({ filePath, now: () => nowMs, instanceId: "instance-b" });
+  assert.equal(restarted.get(obligation.id).deliveryLocalId, cuaLocalId, "the schema must not drop it on load");
+
+  // Numeric ids keep their old normalized form (BigInt, so leading zeros disappear).
+  // A separate obligation, because `begin` dedupes on the source message ids.
+  const numeric = restarted.begin({
+    sourceMessageIds: ["weflow:300"],
+    provider: "weflow-uia",
+    talker: "Azzy",
+    accountId: "account-1",
+    senderId: "user-2",
+    contextToken: "ctx-2",
+    bindingKey: "binding-2",
+    workspaceRoot: "D:/workspace",
+  }).entry;
+  restarted.markVerified(numeric.id, { localId: "0042" });
+  assert.equal(restarted.get(numeric.id).deliveryLocalId, "42");
+});
+
+test("a late verified ledger echo with a CUA-shaped id reconciles like a numeric one", () => {
+  let nowMs = Date.parse("2026-10-09T08:10:00.000Z");
+  const { store } = fixture({ now: () => nowMs });
+  const obligation = beginFixture(store).entry;
+  nowMs += 1_000;
+  store.markTurnAccepted(obligation.id, { threadId: "thread-1", turnId: "turn-1" });
+  const idempotencyKey = buildReplyDeliveryIdempotencyKey(obligation.id, "final-1");
+  nowMs += 1_000;
+  store.markFinalDeliveryStarted(obligation.id, {
+    text: "一条长回复，预览行确认不到",
+    messageKind: "plain_reply",
+    idempotencyKey,
+  });
+  const started = store.get(obligation.id);
+  nowMs += 1_000;
+  store.markDeliveryFailure(obligation.id, {
+    error: new Error("ledger retained an uncertain outbound dispatch"),
+    deliveryUncertain: true,
+  });
+  nowMs += 2_000;
+  store.markTurnCompleted(obligation.id, { hadFinalReply: true });
+
+  const cuaLocalId = "0f1e2d3c4b5a6978";
+  const reconciled = store.reconcileWithLedger({
+    findEntry() {
+      return {
+        idempotencyKey,
+        talker: "Azzy",
+        contentHash: started.finalContentHash,
+        contentKind: "text",
+        imageDigest: "",
+        status: "verified",
+        localId: cuaLocalId,
+        attemptCount: 1,
+        uncertain: false,
+        verifiedAt: new Date(nowMs).toISOString(),
+        updatedAt: new Date(nowMs).toISOString(),
+      };
+    },
+  });
+
+  assert.equal(reconciled, 1);
+  const verified = store.get(obligation.id);
+  assert.equal(verified.terminalOutcome, "verified");
+  assert.equal(verified.deliveryLocalId, cuaLocalId);
+  assert.equal(verified.deliveryCertainty, "certain");
+});
+
 test("late ledger reconciliation stays fail-closed for mismatched proof", () => {
   let nowMs = Date.parse("2026-09-02T08:36:44.000Z");
   const { store } = fixture({ now: () => nowMs });
