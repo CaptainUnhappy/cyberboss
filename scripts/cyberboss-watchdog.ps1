@@ -101,6 +101,16 @@ $WatchdogRuntime = $WatchdogRuntime.Trim().ToLowerInvariant()
 # check that still demands it would be permanently unsatisfiable, would report a
 # phantom failure, and would keep the canary and model-E2E probes parked forever.
 $AppServerRequired = $WatchdogRuntime -eq "codex"
+# Is the retired WeFlow/UIA stack deployed on this machine? When it is not (the
+# wechat-db + CUA stack is), that stack's components must not be reported as
+# current faults: on 2026-10-08 the mismatch planned a Restart every ~30 minutes
+# for `inboxQueue=main_stale_pending_event` (a retired cursor) and
+# `replyObligations=store_invalid` (a validator that only accepts the old
+# provider), and woke the repair worker twice in four hours. Default keeps the
+# old behaviour, so existing deployments are untouched.
+$LegacyStackDeployed = (Get-ProjectEnvValue -Name "CYBERBOSS_WATCHDOG_LEGACY_STACK")
+if ([string]::IsNullOrWhiteSpace($LegacyStackDeployed)) { $LegacyStackDeployed = "true" }
+$LegacyStackDeployed = @("0", "false", "no", "off") -notcontains $LegacyStackDeployed.Trim().ToLowerInvariant()
 $RestartNotificationState = Join-Path $StateDir "cyberboss-watchdog-restart-notifications.json"
 $BridgePidFile = Join-Path $LogDir "shared-wechat.pid"
 $AppServerPidFile = Join-Path $LogDir "shared-app-server.pid"
@@ -3120,6 +3130,43 @@ function Get-HealthSnapshot {
   }
   $activity = Get-PipelineActivityHealth -ExpectedPid $bridgePid
   $desktopInput = Get-DesktopInputIdleState
+  # The retired WeFlow/UIA stack is not deployed here, so normalise its components
+  # to their healthy shape *before* anything reads them. This snapshot builder is
+  # the single place every consumer goes through (the `healthy` aggregate below,
+  # Get-CanaryIdleGateBlockers, the repair planner, the notification gate), so one
+  # normalisation keeps them all in agreement instead of scattering the same gate
+  # across eight decision points - and every real signal (cyberboss, weixin,
+  # activity, pendingInbound, deferredReplies, mainDelivery, canary) still comes
+  # from the live checks.
+  if (-not $LegacyStackDeployed) {
+    $weFlow = [ordered]@{ ready = $true; reason = "legacy_stack_not_deployed" }
+    $uiaAlive = $true
+    $uiaProcessAlive = $true
+    $uiaProcess = [ordered]@{ Ok = $true; notDeployed = $true }
+    $uiaReady = [ordered]@{ Ok = $true; notDeployed = $true }
+    $sourceName = "azzy"
+    $inboxQueue = [ordered]@{
+      healthy = $true
+      reason = "legacy_stack_not_deployed"
+      pendingCount = 0
+      oldestAgeSeconds = 0
+      oldestKey = ""
+      outgoingPoll = [ordered]@{ ready = $true; healthy = $true }
+    }
+    $replyObligations = [ordered]@{
+      healthy = $true
+      reason = "legacy_stack_not_deployed"
+      openCount = 0
+      overdueCount = 0
+      deferredCount = 0
+      terminalFailureCount = 0
+      nextDeadlineAt = ""
+      latestFailureAt = ""
+      latestFailureKey = ""
+      latestFailureOutcome = ""
+      latestFailureError = ""
+    }
+  }
   # This aggregate must stay consistent with Get-WatchdogFailedComponents, which
   # is runtime-aware. While it demanded a live shared app-server unconditionally -
   # both its process and its readyz probe - a non-codex runtime could never be
