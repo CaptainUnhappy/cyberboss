@@ -131,13 +131,16 @@ test("one batch can hold both kinds, and each keeps its own cap", async () => {
 });
 
 /** A minimal stand-in, in the style the other app.js tests already use. */
-function appLike({ config, sent, prefixes = [] }) {
+function appLike({ config, sent, prefixes = [], sendResult = { dispatched: true, verified: true } }) {
   return {
     config,
     activeAccountId: "acct",
     channelAdapter: {
       getKnownContextTokens: () => ({}),
-      sendText: async (payload) => { sent.push(payload); return { ok: true }; },
+      sendText: async (payload) => {
+        sent.push(payload);
+        return typeof sendResult === "function" ? sendResult(payload) : sendResult;
+      },
     },
     runtimeAdapter: {
       getSessionStore: () => ({ buildBindingKey: () => "binding-1" }),
@@ -152,6 +155,74 @@ function appLike({ config, sent, prefixes = [] }) {
     noteDeferredReroute: CyberbossApp.prototype.noteDeferredReroute,
   };
 }
+
+const CUA_CONFIG = { wechatCuaEnabled: true, weflowBridgeBaseUrl: "" };
+
+test("a desktop retry that never dispatched fails instead of counting as delivered", async () => {
+  // Measured 2026-10-09 in the live acceptance run: the retry resolved with
+  // `dispatched:false` (the composer already held unsent text), the scheduler logged
+  // `deferred retry delivered`, and the entry left the queue while the text was still
+  // in WeChat's composer. That is how "the bot does not send by itself" survives an
+  // unlimited retry policy.
+  const sent = [];
+  const app = appLike({
+    config: CUA_CONFIG,
+    sent,
+    sendResult: {
+      dispatched: false,
+      verified: false,
+      uncertain: true,
+      verificationError: "the message box already holds unsent text",
+    },
+  });
+
+  await assert.rejects(
+    CyberbossApp.prototype.deliverDeferredReplyBatch.call(app, {
+      senderId: "wxid_peer",
+      text: "回复",
+      entries: [{ id: "cua:1", provider: "wechat-cua", weflowTalker: "wxid_peer" }],
+    }),
+    /already holds unsent text/u,
+    "a proven non-dispatch must reach the scheduler as a failure",
+  );
+  assert.equal(sent.length, 1, "the send was attempted exactly once");
+});
+
+test("a dispatched but unverified desktop retry is not requeued", async () => {
+  // Retrying a message the client cannot prove was not sent risks sending it twice;
+  // it stays delivered, but it is no longer silent.
+  const sent = [];
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (message) => warnings.push(String(message));
+  try {
+    const app = appLike({
+      config: CUA_CONFIG,
+      sent,
+      sendResult: { dispatched: true, verified: false, verificationError: "preview did not show it" },
+    });
+    await CyberbossApp.prototype.deliverDeferredReplyBatch.call(app, {
+      senderId: "wxid_peer",
+      text: "回复",
+      entries: [{ id: "cua:2", provider: "wechat-cua", weflowTalker: "wxid_peer" }],
+    });
+  } finally {
+    console.warn = originalWarn;
+  }
+  assert.equal(sent.length, 1);
+  assert.equal(warnings.some((line) => /could not be verified/u.test(line)), true, "the gap is said out loud");
+});
+
+test("a verified desktop retry stays a success", async () => {
+  const sent = [];
+  const app = appLike({ config: CUA_CONFIG, sent, sendResult: { dispatched: true, verified: true } });
+  await CyberbossApp.prototype.deliverDeferredReplyBatch.call(app, {
+    senderId: "wxid_peer",
+    text: "回复",
+    entries: [{ id: "cua:3", provider: "wechat-cua", weflowTalker: "wxid_peer" }],
+  });
+  assert.equal(sent.length, 1);
+});
 
 test("a reply born on a channel that is no longer running goes out over the live one", async () => {
   const sent = [];

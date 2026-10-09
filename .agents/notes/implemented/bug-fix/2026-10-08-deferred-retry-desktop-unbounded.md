@@ -33,6 +33,35 @@ Status: implemented
 - **既有回归**：`test/stream-delivery.test.js`（含"deterministic 失败才延迟、不确定绝不延迟"的正反例）、`test/deferred-reply-format.test.js`、`test/pending-inbound-store.test.js`、调度器自带自测（`node src/core/deferred-reply-retry-scheduler.js`）全绿；`npm run check` 与 `npm run verify-notes` 通过。
 - **成因的原始证据**：`~/.cyberboss/cyberboss.service.20261008-092523.err.log`（CUA 栈）里的 `givenUp=10` 那一段；队列快照 `deferred-system-replies.json.bak-loop-2026-10-08T08-46-36-037Z`。
 
+### 真机验收（2026-10-09）与它抓出的第三个缺陷
+
+操作者要求端到端验收，于是预埋一条**出生通道已退役**（`provider: weflow-uia`）的条目再重启，让它走完整链路。live 输出（`cyberboss.service.20261009-140612.*`）：
+
+```
+[cyberboss] deferred retry re-armed senders=1
+[cyberboss] deferred reply re-routed id=e2e-deferred:… from=weflow-uia to=wechat-cua
+[cyberboss] deferred retry delivered sender=文件传输助手 count=1
+```
+
+改道与重试的接线因此是真的。但同一轮验收暴露了**第三个、更致命的一环**：
+
+```
+[cyberboss] cua send unconfirmed (treated as uncertain) chat=文件传输助手: the message box
+             already holds unsent text (…); refusing to type over it
+[cyberboss] deferred retry delivered sender=文件传输助手 count=1        ← 这句是假的
+```
+
+调度器把"有没有抛错"当作投递判据，而**只有官方通道会抛错**（HTTP 失败）；桌面 provider 返回的是驱动词汇（`dispatched` / `verified` / `uncertain`），于是 `dispatched: false` 的一次发送**安静地 resolve** → 调度器记 `delivered`、条目出队，而文字还躺在微信输入框里当草稿。**我加的"小号无限重试"因此根本没机会生效**——不是上限的问题，是"什么算成功"绑错了。
+
+同批修法（`deliverDeferredReplyBatch`）：
+
+- `dispatched !== true`（能证明没发出去）→ **抛错**，条目按原 `id` 回队并重新武装重试（`deliveryUncertain` 随结果保留，供上层区分）；
+- `dispatched === true && verified !== true`（发出去了但没核实）→ 不重试（重试可能重复发送），但**不再静默**：打一行 `deferred retry dispatched but could not be verified`。
+
+离线回归：`test/deferred-reply-retry-policy.test.js` 从 8 例扩到 11 例（新增"没发出去必须变成失败"、"发出了但未核实不进队但要出声"、"已核实仍是成功"）。
+
+**仍然开着的一条**：草稿为什么会留在输入框。这一轮的直接原因是**进程在这次发送与下一次尝试之间被重启**，而"这段文字是我打的"只在部分路径落盘（`cua-unsent-text.json` 当时是空的），重启后它变成"未知文本"，守卫按设计拒绝覆盖 → 这个会话从此发不出东西，只能人工清理（`scripts/cua-rescue-draft.js <聊天> --clear`，验收时已清）。修法是把"我们自己打进去的文字"在**按下发送之前**就落盘，而不是等判定结果。
+
 ## Alternatives considered
 
 - **只修改道、保留统一 8 次上限**：最强理由是改动面最小、重试噪声有界，而且"陈旧路由"才是那 10 条的**直接**死因。否决原因是操作者要的是"这条通道不该压着不发"，而统一上限意味着桌面通道在对方沉默、桌面被占用、驱动半死这些**都可恢复**的情形下仍会把回复退休掉；上限的来源本来就不属于它。

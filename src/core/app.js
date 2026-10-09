@@ -1941,7 +1941,39 @@ class CyberbossApp {
     if (route.weflowExactContact === true) {
       payload.weflowExactContact = true;
     }
-    return this.channelAdapter.sendText(payload);
+    const result = await this.channelAdapter.sendText(payload);
+    if (!isDesktopProvider(payload.provider)) {
+      return result;
+    }
+    // The retry scheduler reads "did it throw" as its delivery verdict, and only the
+    // official channel throws - it is an HTTP call that fails loudly. A desktop provider
+    // answers with the driver's own vocabulary (`dispatched` / `verified` / `uncertain`),
+    // so a send that never got out resolved quietly and its entry was dropped as
+    // delivered. Measured 2026-10-09 in the live acceptance run: the queue emptied
+    // (`deferred retry delivered … count=2`) while the text was still sitting in
+    // WeChat's composer as a draft - which is exactly the "the bot still does not send
+    // by itself" the operator keeps reporting. So a proven non-dispatch is re-thrown and
+    // the entry goes back in the queue with its own retry armed.
+    if (result && result.dispatched !== true) {
+      const error = new Error(
+        result.verificationError
+        || `desktop send did not dispatch (provider=${payload.provider})`
+      );
+      // Only a "certainly not dispatched" verdict may be retried without risking a
+      // duplicate; an unconfirmed one keeps its uncertainty so callers can tell them
+      // apart (the scheduler requeues either way).
+      error.deliveryUncertain = result.uncertain !== false;
+      throw error;
+    }
+    if (result.verified !== true) {
+      // Dispatched but unconfirmed: retrying could duplicate the message, so it is not
+      // requeued - but it is no longer silent either.
+      console.warn(
+        `[cyberboss] deferred retry dispatched but could not be verified; left delivered `
+        + `sender=${senderId} provider=${payload.provider}`
+      );
+    }
+    return result;
   }
 
   /** Say it once per entry, not once per retry. */
