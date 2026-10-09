@@ -864,6 +864,18 @@ function sendMessage(target, chatLabel, text, { session = new CuaSession(), sett
     return { ok: false, verify: "text never reached the message box", steps, certainNotSent: true };
   }
 
+  // Persist "this composer holds OUR text" NOW, before the first attempt to send it.
+  //
+  // Measured 2026-10-09: the record used to be written only on the failure path (after
+  // the send verdict), so a process that died between the write landing and that verdict
+  // - a restart, a killed daemon, a crash - left 72 characters in the composer that the
+  // next process could not identify. Unknown text is treated as the operator's and is
+  // never typed over, which turns one stranded draft into a chat that is mute until
+  // somebody clears it by hand (`scripts/cua-rescue-draft.js <chat> --clear`). The
+  // record is dropped again the moment the composer lets the text go (see the tail of
+  // this function), so the cost of the earlier write is one file write per reply.
+  rememberLeftover(chatLabel, text);
+
   /**
    * Deliver the RETURN for a composer that already holds our text.
    *
@@ -1002,11 +1014,14 @@ function sendMessage(target, chatLabel, text, { session = new CuaSession(), sett
     verdict = sendVerdict(after, text);
   }
   const ok = verdict.ok;
-  // Remember our own unsent text so the next attempt may clear it; forget it once
-  // the message is really out, so a later identical message is not "cleared" preemptively.
-  if (ok) {
+  // Remember / forget OUR OWN unsent text. It was already recorded when the write
+  // landed (see above); here it is either refreshed (the text is still in the composer,
+  // so the next attempt may clear it) or dropped (the composer let go of it, which is
+  // what WeChat does when it sends - keeping the record would leave a stale "this text
+  // is ours" claim around for a later, identical message).
+  if (ok || verdict.boxEmpty) {
     forgetLeftover(chatLabel);
-  } else if (!verdict.boxEmpty) {
+  } else {
     rememberLeftover(chatLabel, text);
   }
   return {

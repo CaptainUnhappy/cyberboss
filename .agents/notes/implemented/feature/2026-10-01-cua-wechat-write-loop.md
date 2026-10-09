@@ -194,6 +194,17 @@ session '<label>' to start it again, or use a new session label.
    日志里只有一行 `refusing to type over`。现在落盘到
    `$CYBERBOSS_STATE_DIR/cua-unsent-text.json`（`CYBERBOSS_CUA_LEFTOVER_FILE` 可覆盖），
    重启后仍然认得"这是我们的字"。
+   **2026-10-09 补上落盘时机（这一条原来只做了一半）**：记录原先只在**发送判定之后**写，
+   于是"文字已经打进去了、进程在判定之前没了"这个窗口里，落盘文件仍是空的——重启后那段文字
+   照样是"未知文本"，同一个会话被堵死（真机验收时实测到 72 字草稿 + 一行
+   `refusing to type over`，只能人工 `scripts/cua-rescue-draft.js <聊天> --clear`）。
+   现在**文字落进输入框的那一刻就落盘**（`sendMessage` 在 `type` 步骤确认后立刻
+   `rememberLeftover`），并且只要输入框放行了文字（`ok` 或 `boxEmpty`）就立刻删掉这条记录，
+   所以每次回复只多一次文件读写的代价。真机验证：一边 80ms 采样 `cua-unsent-text.json`、
+   一边跑 `scripts/cua-wechat-loop-live.js`，采样到 34 次"文件里是我们的待发文本"
+   （`{"文件传输助手": "CUA-LOOP-085713-OUT"}`），发送完成后文件回到 `{}`。
+   回归测试：`test/wechat-cua-client.test.js` 的
+   "text that landed is remembered before the send is attempted"（用"发送新行时抛错"模拟进程消失）。
 2. **微信草稿是"我们的"证据，不需要进程记忆。** 会话列表会把它标成 `[草稿]` 并重复文本——
    那是微信自己保存的草稿，不是"人工正在打字"（后者没有行标记）。所以发送前若发现
    `[草稿]`，就**先把它发出去**（这一步同样受最小化自愈保护），而不是继续拒绝。

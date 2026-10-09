@@ -64,6 +64,65 @@ test_conversation_already_open();
 test_switches_only_after_background_fails();
 test_refuses_to_claim_success_when_the_row_never_appears();
 test_send_reports_success_from_the_preview_row();
+test_text_that_landed_is_remembered_before_the_send_is_attempted();
+
+/**
+ * The crash window, not the failure window.
+ *
+ * Measured 2026-10-09: the leftover record used to be written only AFTER the send
+ * verdict, so a process that died in between left text in the composer that the next
+ * process read as "unknown" - and unknown text is never typed over, which silences that
+ * chat until a human clears it. The discriminator here is the SECOND attempt: with the
+ * record written at type time it recognises its own text and clears it; without it, it
+ * refuses (`refusing to type over it`).
+ */
+function test_text_that_landed_is_remembered_before_the_send_is_attempted() {
+  const text = "CRASH-WINDOW-REPLY";
+  const calls = [];
+  const session = new CuaSession("test");
+  session.windowMinimized = () => false;
+  let crashOnNewline = true;
+  // Phase 1 answers, then phase 2 (the second attempt) continues in the same script.
+  const script = [
+    // --- attempt 1: the write lands... ---
+    { tool: "get_window_state", reply: snapshot([row("文件传输助手"), box("文件传输助手", "", "tok-1"), searchBox()]) },
+    { tool: "type_text", reply: { route: "accessibility", effect: "confirmed" } },
+    { tool: "get_window_state", reply: snapshot([row("文件传输助手"), box("文件传输助手", text, "tok-2"), searchBox()]) },
+    // --- attempt 2: the text in the composer is recognised as ours and cleared ---
+    { tool: "get_window_state", reply: snapshot([row("文件传输助手"), box("文件传输助手", text, "tok-3"), searchBox()]) },
+    { tool: "set_value", reply: { route: "accessibility", effect: "confirmed" } },
+    { tool: "get_window_state", reply: snapshot([row("文件传输助手"), box("文件传输助手", "", "tok-4"), searchBox()]) },
+    { tool: "type_text", reply: { route: "accessibility", effect: "confirmed" } },
+    { tool: "get_window_state", reply: snapshot([row("文件传输助手"), box("文件传输助手", text, "tok-4"), searchBox()]) },
+    { tool: "type_text", reply: { route: "synthetic_events", effect: "unverifiable" } },
+    { tool: "get_window_state", reply: snapshot([row(`文件传输助手 ${text} 15:40`), box("文件传输助手"), searchBox()]) },
+  ];
+  session.call = (tool, args) => {
+    calls.push({ tool, args });
+    if (tool === "type_text" && args.text === "\n" && crashOnNewline) {
+      crashOnNewline = false;
+      // What a restart looks like from inside this function: the call never returns.
+      throw new Error("the process went away before the send verdict");
+    }
+    const next = script.shift();
+    if (!next) throw new Error(`unexpected call: ${tool}`);
+    assert.strictEqual(tool, next.tool, `expected ${next.tool}, got ${tool}`);
+    return next.reply;
+  };
+
+  assert.throws(
+    () => sendMessage(TARGET, "文件传输助手", text, { session }),
+    /went away before the send verdict/u,
+    "the crash has to happen after the text landed",
+  );
+
+  const second = sendMessage(TARGET, "文件传输助手", text, { session });
+  const cleared = second.steps.find((step) => step.step === "clear-leftover");
+  assert.ok(cleared, "text written before the crash must still be recognised as ours");
+  assert.strictEqual(cleared.text, text);
+  assert.strictEqual(second.ok, true, `expected the second attempt to send, got ${second.verify}`);
+  console.log("ok   text that landed is remembered before the send is attempted");
+}
 
 function test_conversation_already_open() {
   const { session, calls } = fakeDriver([
