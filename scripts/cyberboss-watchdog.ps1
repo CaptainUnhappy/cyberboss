@@ -72,6 +72,37 @@ function Get-ProjectEnvValue {
   return ""
 }
 
+function ConvertFrom-NodeRunnerOutput {
+  param(
+    [object[]]$Output = @(),
+    [int]$ExitCode = 0
+  )
+
+  # Node runners print one JSON receipt on stdout; diagnostics may follow on
+  # stderr. Two PS 5.1 traps make the naive `2>&1` + whole-stream parse unsafe:
+  # under `$ErrorActionPreference = "Stop"` the FIRST stderr line of a native
+  # call is a terminating NativeCommandError - the child is abandoned mid-run
+  # (measured 2026-10-11: the canary run 18ee0ec4 lost its summary that way and
+  # its raw `cua send slow` warning was filed as the canary error), and a merged
+  # stream is not valid JSON anyway. Callers relax Stop for the call and hand
+  # the raw lines here: every line that plausibly starts a JSON document is
+  # tried, and the last successful parse wins. Returns $null when nothing
+  # parses; the caller decides what that means.
+  $parsed = $null
+  foreach ($line in @($Output)) {
+    $text = ([string]$line).Trim()
+    if (-not $text) { continue }
+    if (-not ($text.StartsWith("{") -or $text.StartsWith("["))) { continue }
+    try {
+      $candidate = $text | ConvertFrom-Json
+    } catch {
+      continue
+    }
+    if ($null -ne $candidate) { $parsed = $candidate }
+  }
+  return $parsed
+}
+
 $configuredStateDir = Get-ProjectEnvValue -Name "CYBERBOSS_STATE_DIR"
 $StateDir = if ($configuredStateDir) { $configuredStateDir } else { Join-Path $HOME ".cyberboss" }
 $LogDir = Join-Path $StateDir "logs"
@@ -2453,10 +2484,19 @@ function Invoke-CanaryCheck {
     if ($DemandKey) { $arguments += @("--demand-key", $DemandKey) }
   }
   try {
-    $output = @(& $node.Source @arguments 2>&1)
-    $exitCode = $LASTEXITCODE
-    $jsonText = ($output | ForEach-Object { [string]$_ }) -join "`n"
-    $parsed = $jsonText.Trim() | ConvertFrom-Json
+    # Relax Stop for the native call; see ConvertFrom-NodeRunnerOutput.
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+      $output = @(& $node.Source @arguments 2>&1)
+      $exitCode = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $previousPreference
+    }
+    $parsed = ConvertFrom-NodeRunnerOutput -Output $output -ExitCode $exitCode
+    if ($null -eq $parsed) {
+      throw "canary runner produced no JSON receipt (exit=$exitCode)"
+    }
     $action = [string]$parsed.action
     $healthy = if ($null -eq $parsed.PSObject.Properties["healthy"] `
       -or $null -eq $parsed.healthy) {
@@ -2547,10 +2587,16 @@ function Invoke-ModelCanaryCheck {
     $arguments += @("--demand-key", $DemandKey.Trim())
   }
   try {
-    $output = @(& $node.Source @arguments 2>&1)
-    $exitCode = $LASTEXITCODE
-    $jsonText = ($output | ForEach-Object { [string]$_ }) -join "`n"
-    $parsed = $jsonText.Trim() | ConvertFrom-Json
+    # Relax Stop for the native call; see ConvertFrom-NodeRunnerOutput.
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+      $output = @(& $node.Source @arguments 2>&1)
+      $exitCode = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $previousPreference
+    }
+    $parsed = ConvertFrom-NodeRunnerOutput -Output $output -ExitCode $exitCode
     if ($null -eq $parsed -or [string]$parsed.mode -ne "model_e2e") {
       throw "model E2E runner output schema is invalid"
     }
@@ -3462,10 +3508,16 @@ function Invoke-WatchdogRestartNotification {
       $json,
       [System.Text.UTF8Encoding]::new($false)
     )
-    $output = @(& $node.Source $RestartNotificationScript --action $Action --request-file $requestFile 2>&1)
-    $exitCode = $LASTEXITCODE
-    $jsonText = ($output | ForEach-Object { [string]$_ }) -join "`n"
-    $parsed = $jsonText.Trim() | ConvertFrom-Json
+    # Relax Stop for the native call; see ConvertFrom-NodeRunnerOutput.
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+      $output = @(& $node.Source $RestartNotificationScript --action $Action --request-file $requestFile 2>&1)
+      $exitCode = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $previousPreference
+    }
+    $parsed = ConvertFrom-NodeRunnerOutput -Output $output -ExitCode $exitCode
     if ($exitCode -ne 0 -or $null -eq $parsed) {
       throw "restart notification helper exited $exitCode"
     }
@@ -4910,7 +4962,18 @@ try {
   if ($repairExitCode -ne 0) {
     throw "$repairMode returned exit code $repairExitCode"
   }
-  Ensure-AzzySource
+  if ($LegacyStackDeployed) {
+    Ensure-AzzySource
+  } else {
+    # The azzy send-source lives on the legacy WeFlow UIA bridge. On the db+CUA
+    # deployment nothing listens there, and its 30s failed poll used to abort
+    # every mechanical repair with `controller_error` right after a clean
+    # restart (measured 2026-10-11: the 09:45, 10:00 and 16:00 repairs all
+    # ended "did not persist the azzy send source within 30s: could not
+    # connect"). The snapshot already normalises this component to healthy
+    # when the legacy stack is not deployed - the repair planner now agrees.
+    Write-WatchdogLog "azzy send-source reset skipped: the legacy WeFlow/UIA stack is not deployed"
+  }
   $repaired = Wait-WatchdogInfrastructureRecovery `
     -TimeoutSeconds 30 `
     -IgnoreMainDelivery:$ignoreMainDeliveryDuringRepair `
