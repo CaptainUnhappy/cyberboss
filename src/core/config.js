@@ -138,8 +138,22 @@ function readConfig() {
     // WeChat downloads a picture's original only when the conversation is shown,
     // so a message that arrived as a preview gets one foreground click to fetch
     // it. On by default because the alternative is answering a 94x210 thumbnail.
-    wechatDbImageUpgrade: readBoolEnv("CYBERBOSS_WECHAT_DB_IMAGE_UPGRADE") !== false,
+    // `readBoolEnv` answers FALSE for an unset variable, so `readBoolEnv(...) !== false` was
+    // false for everyone who never set the flag - i.e. the "on by default" documented here
+    // and in docs/wechat-db-inbox.md was, in practice, "off unless you opt in". Measured
+    // 2026-10-10 by printing the resolved config: `{imageUpgrade:false, expandFetch:false}`
+    // on a machine where neither variable is set. `readOptionalBoolEnv` is the helper that
+    // distinguishes "unset" (undefined) from "explicitly off" (false).
+    wechatDbImageUpgrade: readOptionalBoolEnv("CYBERBOSS_WECHAT_DB_IMAGE_UPGRADE") !== false,
     wechatDbImageUpgradeWaitMs: readIntEnv("CYBERBOSS_WECHAT_DB_IMAGE_UPGRADE_WAIT_MS") || 2_500,
+    // Two kinds of message arrive in a state only the CLIENT can complete, and both are
+    // completed by a CLICK - there is no "wait for it" like there is for a picture:
+    // a received VIDEO is downloaded when it is played, and a MERGED-FORWARD CARD's
+    // pictures when the card is opened. So this path clicks once (measured 2026-10-10:
+    // one click produced the mp4 on disk) and re-reads. On by default,
+    // off with CYBERBOSS_WECHAT_DB_EXPAND_FETCH=false.
+    wechatDbExpandFetch: readOptionalBoolEnv("CYBERBOSS_WECHAT_DB_EXPAND_FETCH") !== false,
+    wechatDbExpandFetchWaitMs: readIntEnv("CYBERBOSS_WECHAT_DB_EXPAND_FETCH_WAIT_MS") || 5_000,
     // Opt-in: never take the foreground, not even for the 150-300ms activation a
     // conversation switch costs. A reply whose conversation is not already open is
     // then deferred instead of being delivered now.

@@ -255,6 +255,7 @@ $CanaryDeferredActions = @(
   "deferred_busy",
   "not_due",
   "obligation_wait",
+  "stored_unverified",
   "target_changed_pending",
   "target_verification_budget_wait",
   "urgent_budget_wait",
@@ -2782,6 +2783,37 @@ function Set-SnapshotCanaryResult {
     -and -not $confirmedModelFailure)
 }
 
+function Set-SnapshotStoredCanaryUnverified {
+  param(
+    [Parameter(Mandatory = $true)]$Snapshot,
+    [Parameter(Mandatory = $true)]$Canary,
+    [string[]]$Blockers = @()
+  )
+
+  # The canary was neither probed nor deliberately deferred this heartbeat, so the
+  # only thing the snapshot holds is the last COMPLETED result read from the schedule
+  # file - `action="failed"`, `repairable=$true`. Leaving that in place is wrong twice
+  # over: it claims a fresh observation nobody made, and the planner cannot tell it
+  # apart from a probe that just failed, so `Test-CanaryDeferredOnly` misses it and the
+  # stored failure keeps accumulating confirmations until it authorizes a Restart.
+  # Measured 2026-10-14: the desktop was in use (so the canary idle gate refused) while
+  # WeChat had been quiet for hours (so the "recent user" deferral did not apply) - the
+  # fall-through labelled nothing, confirmed `canary=action=failed,repairable=true` twice
+  # and executed a Restart at 04:14Z that stopped the 8776 bridge for nothing; at 05:59Z
+  # the same fingerprint woke the repair session again while the channel was healthy.
+  # Unknown is neither success nor failure: keep the stored fields for diagnosis, but
+  # report them as unverified and non-repairable so no scheduler wait can authorize a
+  # restart (the same rule the runner's own budget waits already follow).
+  $blockerText = @($Blockers | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }) -join ","
+  $Canary.status = "deferred_no_probe"
+  $Canary.action = "stored_unverified"
+  $Canary.healthy = $null
+  $Canary.attempted = $false
+  $Canary.repairable = $false
+  $Canary.detail = "no canary branch ran this heartbeat; the stored result is not a fresh observation (blockers=$blockerText)"
+  Set-SnapshotCanaryResult -Snapshot $Snapshot -Canary $Canary
+}
+
 function Set-SnapshotModelCanaryResult {
   param(
     [Parameter(Mandatory = $true)]$Snapshot,
@@ -4492,6 +4524,16 @@ try {
     $deferredCanary.healthy = $null
     $deferredCanary.detail = "waiting for five quiet minutes after the last user message"
     Set-SnapshotCanaryResult -Snapshot $snapshot -Canary $deferredCanary
+  } elseif (-not $canaryInvoked) {
+    # No branch above ran: the canary is not due, its runner budget is spent, or the
+    # idle/durability gates refused - and the snapshot therefore still carries the last
+    # completed result from the schedule file. Label it as such instead of letting a
+    # stored `failed` masquerade as a fresh probe failure; see the function for the
+    # 2026-10-14 Restart this leak authorized.
+    Set-SnapshotStoredCanaryUnverified `
+      -Snapshot $snapshot `
+      -Canary (Read-CanaryStatus) `
+      -Blockers @(Get-CanaryIdleGateBlockers -Snapshot $snapshot)
   }
 
   if ($canaryInvoked) {

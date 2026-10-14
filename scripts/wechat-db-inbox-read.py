@@ -22,6 +22,8 @@ serve:     --serve                                  -> JSON-lines request/respon
            request  {"id":1,"cmd":"snapshot","chat":"...","limit":50}
            response {"id":1,"ok":true,"snapshot":{...}}
            also:   {"cmd":"sessions"} / {"cmd":"ping"} / {"cmd":"stop"}
+           serve 进程还会在 <cache_dir>/.reader-lock.json 里登记自己，并回收
+           同一个父进程留下的旧 reader（见 scripts/wechat_reader_lock.py）
 
 Serve mode exists because a fresh process re-decrypts every page it touches;
 keeping one process alive keeps the plaintext snapshot cache warm, so a poll
@@ -59,6 +61,11 @@ for _stream in (sys.stdout, sys.stderr):
 
 from wechat_db_reader.content_codec import decompress_content  # noqa: E402
 from wechat_db_reader.db_reader import WeChatDbReader  # noqa: E402
+
+try:  # 同目录的自有模块：缺失或损坏时只降级成"不登记"，不拖垮读库
+    import wechat_reader_lock as reader_lock  # noqa: E402
+except Exception:  # noqa: BLE001
+    reader_lock = None
 
 MAX_TEXT = 8000
 MAX_TITLE = 500
@@ -2001,7 +2008,46 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def reader_cache_dir(reader: SnapshotReader) -> Path:
+    """读库进程与 MediaResolver 共用的那份明文快照目录。"""
+    return Path(reader.cache_dir or (Path(tempfile_root()) / "cyberboss-wechat-db"))
+
+
+def acquire_reader_lock(reader: SnapshotReader):
+    """登记这个 --serve 进程，必要时先回收上一代 reader。
+
+    只有常驻模式参与：一次性 --chat 调用是探针，不该写登记、更不该杀进程。
+    任何异常都只降级成"没有登记"，读库照常服务。
+    """
+    if reader_lock is None:
+        return None
+    try:
+        return reader_lock.acquire(
+            reader_cache_dir(reader), script=Path(__file__).name, log=log,
+        )
+    except Exception as error:  # noqa: BLE001
+        log(f"reader lock unavailable ({type(error).__name__}: {error}); carrying on without it")
+        return None
+
+
 def serve(reader: SnapshotReader) -> int:
+    """常驻服务的外壳：登记 → 跑请求循环 → 摘牌。
+
+    启动时登记自己（``<cache_dir>/.reader-lock.json``）：同一个缓存目录上只应
+    有一个服务进程，被留下的旧 reader 在这里被回收——否则双方都会在
+    ``os.replace`` 上撞 WinError 5，然后各自冻在一份旧快照上，机器人读到的
+    是一份不再更新的库（2026-10-13 生产故障的形状）。
+    见 scripts/wechat_reader_lock.py。
+    """
+    lock = acquire_reader_lock(reader)
+    try:
+        return serve_loop(reader, lock)
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+def serve_loop(reader: SnapshotReader, lock=None) -> int:
     """JSON-lines loop; one request per line, one response per line."""
     for line in sys.stdin:
         raw = line.strip()
@@ -2013,6 +2059,8 @@ def serve(reader: SnapshotReader) -> int:
             print(json.dumps({"ok": False, "error": f"bad request json: {error}"}), flush=True)
             continue
         request_id = request.get("id")
+        if lock is not None:
+            lock.touch()  # 心跳：登记文件的 mtime 说明"这个 reader 还在服务"
         command = str(request.get("cmd") or "snapshot")
         try:
             if command == "ping":

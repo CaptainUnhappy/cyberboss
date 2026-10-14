@@ -18,6 +18,27 @@ const { findWeChatWindow } = require("../src/integrations/wechat-cua/client");
 const PROMO = { pid: 1, window_id: 10, title: "微信", minimized: false, bounds: { x: 615, y: 229, width: 690, height: 564 } };
 const MAIN = { pid: 1, window_id: 20, title: "微信", minimized: true, bounds: { x: -31992, y: -32000, width: 183, height: 26 } };
 
+// Measured 2026-10-14 on the live desktop: a harness window whose TITLE mentions 微信
+// (its session is named "清理微信更新升级包") sat next to the real client. The harness
+// has a session list and an input box, so it scored a perfect chat structure and won the
+// pick - every send went to a window with no "Ally" row. Only the binary tells them apart.
+const HARNESS = {
+  pid: 7608,
+  window_id: 30,
+  title: "清理微信更新升级包 — DeepSeek Harness",
+  app_name: "DeepSeek Harness.exe",
+  minimized: false,
+  bounds: { x: 0, y: 0, width: 1920, height: 1020 },
+};
+const CLIENT = {
+  pid: 44964,
+  window_id: 40,
+  title: "微信",
+  app_name: "Weixin.exe",
+  minimized: false,
+  bounds: { x: 138, y: 76, width: 1107, height: 866 },
+};
+
 const row = (label) => ({ role: "ListItem", label, frame: { x: 485, y: 300, w: 300, h: 78 } });
 const composer = { role: "Edit", label: "文件传输助手", value: "", frame: { x: 400, y: 700, w: 700, h: 60 } };
 const promoElement = { role: "Button", label: "忽略本次更新", frame: { x: 700, y: 400, w: 120, h: 40 } };
@@ -34,6 +55,8 @@ function session({ windows, snapshots }) {
 
 test_a_promo_dialog_never_wins_over_the_chat_window();
 test_without_a_structural_match_the_largest_window_is_used();
+test_a_chat_like_window_of_another_binary_never_wins_over_the_client();
+test_the_binary_filter_holds_even_when_the_client_has_no_structural_match();
 console.log("all window tests passed");
 
 function test_a_promo_dialog_never_wins_over_the_chat_window() {
@@ -54,4 +77,31 @@ function test_without_a_structural_match_the_largest_window_is_used() {
   assert.strictEqual(win.window_id, 10, "with nothing looking like a chat client, size remains the fallback");
   assert.strictEqual(win.matchedBy, "largest-window", "and the caller can tell that this was a guess");
   console.log("ok   with no structural match it falls back to size, and says so");
+}
+
+function test_a_chat_like_window_of_another_binary_never_wins_over_the_client() {
+  const s = session({
+    windows: [HARNESS, CLIENT],
+    snapshots: {
+      // The harness is the better-looking chat of the two, and still must lose.
+      30: [row("清理微信更新升级包\nhi\n13:00\n"), row("另一个会话\nold\n13:01\n"), composer],
+      40: [row("Ally\nhi\n13:02\n"), row("文件传输助手\nold\n13:03\n"), composer],
+    },
+  });
+  const win = findWeChatWindow(s);
+  assert.strictEqual(win.pid, 44964, "only the WeChat client binary may be picked");
+  assert.strictEqual(win.candidates, 1, "the harness window was filtered out, not merely out-scored");
+  assert.strictEqual(win.titleCandidates, 2, "and the report still says how many titles matched");
+  console.log("ok   a chat-like window of another binary never shadows the client");
+}
+
+function test_the_binary_filter_holds_even_when_the_client_has_no_structural_match() {
+  const s = session({
+    windows: [HARNESS, CLIENT],
+    snapshots: { 30: [row("清理微信更新升级包\nhi\n13:00\n"), row("另一个会话\nold\n13:01\n"), composer], 40: [] },
+  });
+  const win = findWeChatWindow(s);
+  assert.strictEqual(win.pid, 44964, "the client is still the only candidate when it looks empty");
+  assert.strictEqual(win.matchedBy, "largest-window", "and the guess is labelled as a guess");
+  console.log("ok   the binary filter does not depend on the client scoring");
 }

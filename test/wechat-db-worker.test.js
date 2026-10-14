@@ -29,6 +29,7 @@ function fakeChild() {
     },
   };
   child.exitCode = null;
+  child.signalCode = null;
   child.killed = false;
   child.kill = () => {
     child.killed = true;
@@ -39,7 +40,7 @@ function fakeChild() {
   return child;
 }
 
-function harness() {
+function harness(options = {}) {
   const children = [];
   const spawnImpl = () => {
     const child = fakeChild();
@@ -53,7 +54,7 @@ function harness() {
     error: (m) => logs.error.push(m),
     debug: (m) => logs.debug.push(m),
   };
-  const worker = new WechatDbWorker({ spawnImpl, logger, requestTimeoutMs: 500 });
+  const worker = new WechatDbWorker({ spawnImpl, logger, requestTimeoutMs: 500, ...options });
   return { worker, children, logs, child: () => children[children.length - 1] };
 }
 
@@ -172,4 +173,51 @@ test("a non-JSON line is reported and does not poison later responses", async ()
   await pending;
   assert.equal(logs.warn.length, 1);
   assert.match(logs.warn[0], /not JSON/);
+});
+
+// Reader lifecycle is the half that used to be invisible: a reader replaced six
+// times overnight looked exactly like a reader that never restarted, and the only
+// visible artefact was a snapshot cache that had stopped changing.
+
+test("a spawn is logged with its pid and start count", async () => {
+  const { worker, child, logs } = harness();
+  const pending = worker.request({ cmd: "ping" }); // the child spawns on first use
+  assert.match(logs.log.join("\n"), /wechat-db reader started pid=.+ start=#1/);
+  const id = JSON.parse(child().written[0]).id;
+  child().respond({ id, ok: true });
+  await pending;
+});
+
+test("an exit says who ended the reader", async () => {
+  const { worker, logs } = harness();
+  const pending = worker.request({ cmd: "ping" });
+  pending.catch(() => {});
+  worker.kill("request timeout");
+  assert.match(logs.warn.join("\n"), /reader exited .*code=0 .*\(request timeout\)/);
+  await assert.rejects(pending, /killed/);
+});
+
+test("an asked-for stop is reported as a stop, not as a death", async () => {
+  const { worker, child, logs } = harness();
+  const pending = worker.request({ cmd: "ping" });
+  const stopping = worker.stop();
+  const stopLine = JSON.parse(child().written[1]);
+  child().respond({ id: JSON.parse(child().written[0]).id, ok: true });
+  await pending;
+  child().respond({ id: stopLine.id, ok: true });
+  await stopping;
+  child().emit("exit", 0, null); // the reader exits after answering
+  assert.match(logs.warn.join("\n"), /\(stop-requested\)/);
+});
+
+test("a kill that does not take is reported instead of leaking an orphan", async () => {
+  const { worker, child, logs } = harness({ killVerifyMs: 20 });
+  const pending = worker.request({ cmd: "ping" });
+  pending.catch(() => {});
+  child().kill = () => {
+    /* the process ignores it and stays alive */
+  };
+  worker.kill("request timeout");
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.match(logs.warn.join("\n"), /kill did not take: pid=/);
 });

@@ -601,6 +601,13 @@ class CyberbossApp {
         ? (peer) => this.openChatForImageUpgrade(peer)
         : null,
       imageUpgradeWaitMs: this.config.wechatDbImageUpgradeWaitMs,
+      // A video's body only exists after the client PLAYS it, and playing is a click on
+      // the bubble - so this is the click tool's first production caller. Same gating as
+      // the image upgrade: needs a CUA writer, and off entirely when the config says so.
+      expandFetch: this.config.wechatDbExpandFetch && this.config.wechatCuaEnabled
+        ? (peer, talker, targets) => this.clickExpandableMessages(peer, talker, targets)
+        : null,
+      expandFetchWaitMs: this.config.wechatDbExpandFetchWaitMs,
       // A picture handed over as a preview: the inbox keeps watching for the
       // original and tells us here if it lands while the turn has not started.
       // Delivery itself does not wait for it - that wait would delay the
@@ -644,6 +651,153 @@ class CyberbossApp {
     }
     console.log(`[cyberboss] wechat-db image upgrade opened chat=${label}`);
     return true;
+  }
+
+  /**
+   * Click the expandable messages in one conversation so WeChat downloads what only the
+   * client can fetch.
+   *
+   * Two shapes, one mechanism, both measured:
+   *
+   *   * a received VIDEO has no local body until the client PLAYS it - the cover itself is
+   *     only written when the message is rendered, and the CDN coordinates in the row are
+   *     unusable from outside the client (`HTTP 400` for every parameter shape). Clicking
+   *     the bubble centre once made the client write `<stem>.mp4` at exactly `<length>`
+   *     (measured 2026-10-10);
+   *   * a MERGED-FORWARD CARD's pictures are only downloaded when the card is OPENED
+   *     (measured 2026-10-09: clicking the card wrote `Rec/<id>/Img/0..4`).
+   *
+   * `targets` are the messages the reader reported as incomplete, each carrying why
+   * (`reason`) - so this clicks what is actually missing instead of everything. A video is
+   * found by its `视频 …` label; a card by its own title, which is what the bubble's label
+   * carries, with a generic fallback because the exact label shape of a card bubble has not
+   * been measured yet.
+   *
+   * Each click costs the foreground, so: one click per target, at most `MAX` targets per
+   * call, and the caller's per-chat cooldown bounds how often this runs at all.
+   *
+   * Returns false when no target could be clicked at all (no CUA writer, nothing in view,
+   * or WeChat could not be raised), so the caller reports honestly instead of waiting.
+   */
+  clickExpandableMessages(peer, talker, targets = []) {
+    const label = normalizeCommandArgument(peer);
+    if (!label) {
+      return false;
+    }
+    const { CuaSession, findWeChatWindow, toTarget, ensureConversation } = require("../integrations/wechat-cua/client");
+    const { clickMessage, findBubbleByScrolling, isFullyInView, isVideoBubble, findMessageByTime } = require("../integrations/wechat-cua/message-click");
+    const session = new CuaSession(`cyberboss-expand-${process.pid}`);
+    const window = findWeChatWindow(session);
+    if (window?.minimized) {
+      // A minimized window refuses every foreground click, and a canvas page needs a real
+      // one. SW_SHOWNOACTIVATE restores it without taking the foreground from the user.
+      session.restoreMinimized(window.pid);
+    }
+    const target = toTarget(findWeChatWindow(session));
+    const wanted = new RegExp(`^\\s*${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`);
+    const first = session.call("get_window_state", { ...target, max_elements: 400, include_screenshot: false });
+    const firstPayload = first?.payload ?? first;
+    const bounds = firstPayload?.window_bounds || null;
+    const onChat = (firstPayload?.elements || []).some(
+      (el) => el?.role === "Edit" && wanted.test(String(el.label || ""))
+    );
+    if (!onChat) {
+      // The bubbles are only clickable in THEIR conversation; switching costs a foreground
+      // activation, which is the same price the image upgrade pays.
+      ensureConversation(session, target, label);
+    }
+
+    const wantedList = Array.isArray(targets) ? targets.slice(0, 3) : [];
+    let clicked = 0;
+    for (const entry of wantedList) {
+      const message = entry?.message || entry || {};
+      const kind = normalizeText(message?.kind);
+      const matcher = kind === "video"
+        // `^视频` alone also matches a TEXT message that starts with the word 视频
+        // ("视频我从缓存里翻到了…") - measured 2026-10-10, the click landed on that text
+        // instead of the bubble next to it. A bubble's label is `视频 m:ss` / `视频 下载m:ss`.
+        ? (text) => isVideoBubble(text)
+        : (text) => {
+          const title = normalizeText(message?.cardTitle);
+          if (title && text.includes(title)) return true;
+          return /聊天记录/.test(text);
+        };
+      const fresh = session.call("get_window_state", { ...target, max_elements: 400, include_screenshot: false });
+      let freshPayload = fresh?.payload ?? fresh;
+      // Anchor on the message's own TIME, not on "the first video bubble": every video
+      // bubble is labelled `视频 m:ss`, so the first match is whichever one happens to be
+      // on top - measured 2026-10-10, three attempts in a row clicked old videos while the
+      // new one stayed unprocessed. The time marker above the group is the identity.
+      let bubble = findMessageByTime(freshPayload?.elements, message, {
+        isVideo: isVideoBubble,
+        cardTitle: normalizeText(message?.cardTitle),
+      }) || (freshPayload?.elements || []).find(
+        (el) => el?.role === "ListItem" && matcher(String(el.label || ""))
+      );
+      if (!bubble) {
+        console.warn(
+          `[cyberboss] wechat-db expand click chat=${label} kind=${kind} localId=${message?.localId} `
+          + "found no bubble in view; the client cannot be asked for this one"
+        );
+        continue;
+      }
+      if (!isFullyInView(bubble, freshPayload?.window_bounds)) {
+        // A bubble scrolled half out of the list still appears in the tree, and clicking
+        // its "centre" lands on the chat header (measured: y=-81 clicked at y=86). Scroll
+        // it into view first; the wheel is the only way to move a canvas list.
+        const moved = findBubbleByScrolling(session, target, (text) => matcher(text), {
+          snapshot: freshPayload,
+          maxSteps: 4,
+        });
+        console.log(
+          `[cyberboss] wechat-db expand scroll chat=${label} localId=${message?.localId} `
+          + `steps=${moved.steps} inView=${Boolean(moved.element && isFullyInView(moved.element, moved.snapshot?.window_bounds))}`
+        );
+        if (moved.element && isFullyInView(moved.element, moved.snapshot?.window_bounds)) {
+          freshPayload = moved.snapshot;
+          bubble = moved.element;
+        } else {
+          console.warn(
+            `[cyberboss] wechat-db expand click chat=${label} localId=${message?.localId} `
+            + "stayed out of view after scrolling; not clicking blind"
+          );
+          continue;
+        }
+      }
+      const outcome = clickMessage(session, target, bubble, {
+        // A media bubble lives at one END of the full-width message row, and the row centre
+        // is empty chat background: measured 2026-10-10, three centre clicks on a phone-sent
+        // video changed nothing while a click 120px in from the row's left edge downloaded
+        // the file at once. Incoming messages are drawn on the left, outgoing on the right.
+        align: normalizeText(message?.direction) === "outgoing" ? "right" : "left",
+        snapshot: freshPayload,
+        bounds: freshPayload?.window_bounds || bounds,
+        // Without the capture id the driver cannot anchor window-local pixels, so the tool
+        // skips its pixel rung and uses the raise-and-inject helper with absolute screen
+        // coordinates - which is the rung that works here anyway.
+        captureId: freshPayload?.capture_id,
+      });
+      console.log(
+        `[cyberboss] wechat-db expand click chat=${label} kind=${kind} localId=${message?.localId} `
+        + `clicked=${outcome.clicked} route=${outcome.route} label=${String(bubble.label || "").slice(0, 24)}`
+        + (outcome.error ? ` error=${outcome.error}` : "")
+      );
+      if (outcome.clicked) {
+        clicked += 1;
+      }
+      // Space between clicks: the client starts a download within ~1s, and clicking again
+      // while a player or a record window is still opening is how the wrong thing opens.
+      if (clicked && wantedList.length > 1) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_200);
+      }
+    }
+    if (!clicked) {
+      console.warn(
+        `[cyberboss] wechat-db expand click chat=${label} produced no click `
+        + `(targets=${wantedList.length}; no bubble in view, or WeChat could not be raised)`
+      );
+    }
+    return clicked > 0;
   }
 
   /**

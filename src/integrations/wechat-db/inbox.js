@@ -58,6 +58,12 @@ class WechatDbInboxSource {
     imageUpgradeNoticeMs = 2_500,
     imageUpgradeDeadlineMs = 90_000,
     onImageUpgraded = null,
+    // Videos need a CLICK, not a wait: WeChat downloads a received video only when it is
+    // played. Same injection shape as `imageUpgrade` so a test can assert the cooldown
+    // without a live client, and `null` switches the whole path off.
+    expandFetch = null,
+    expandFetchWaitMs = 5_000,
+    expandFetchCooldownMs = 60_000,
     // Past this age an outgoing row the ledger does not claim is our own residue,
     // not somebody typing. Left undefined so `config.selfManualMaxAgeMs` (the
     // constructor already receives the whole config) can supply it.
@@ -97,6 +103,12 @@ class WechatDbInboxSource {
     // started yet; it must never start a second turn.
     this.onImageUpgraded = typeof onImageUpgraded === "function" ? onImageUpgraded : null;
     this.pendingImageUpgrades = new Map();
+    // Injected the same way, and for the same reason: clicking an expandable message
+    // takes the foreground, so tests must be able to count attempts without a desktop.
+    this.expandFetch = typeof expandFetch === "function" ? expandFetch : null;
+    this.expandFetchWaitMs = expandFetchWaitMs;
+    this.expandFetchCooldownMs = expandFetchCooldownMs;
+    this.expandFetchAt = new Map();
     // Rows already handed over early (envelope id -> nothing). Survives the watcher
     // entry on purpose: see `rememberImageHandedOver`.
     this.imageHandedOver = new Set();
@@ -141,6 +153,11 @@ class WechatDbInboxSource {
       imageThumbnail: 0,
       imageMissing: 0,
       lastImage: "",
+      // Videos whose body had to be fetched by clicking the bubble, and how many
+      // clicks actually produced a file. `videoFetches` counts attempts, so
+      // "attempted but the client never wrote it" is visible instead of inferred.
+      videoFetches: 0,
+      videoFetched: 0,
     };
   }
 
@@ -224,8 +241,7 @@ class WechatDbInboxSource {
    * The wait is bounded by the caller, because the caller is what decides whether
    * the acknowledgement ("处理中") waits with it. It must not: the operator's rule
    * is "the formal reply may be late, the acknowledgement may not".
-   */
-  async upgradeThumbnailImages(snapshots, { maxWaitMs = 0, sessionMs = 0 } = {}) {
+   */  async upgradeThumbnailImages(snapshots, { maxWaitMs = 0, sessionMs = 0 } = {}) {
     if (!this.imageUpgrade) {
       return snapshots;
     }
@@ -277,6 +293,131 @@ class WechatDbInboxSource {
   }
 
   /**
+   * Click the expandable messages so WeChat downloads what it is holding back, then read
+   * again.
+   *
+   * Two kinds of message arrive in a state where only the CLIENT can complete them:
+   *
+   *   * a received VIDEO has no local body until the client PLAYS it (measured 2026-10-04
+   *     and again 2026-10-10): the row carries CDN coordinates nobody outside the client
+   *     can use and the cover itself is only written when the message is rendered;
+   *   * a MERGED-FORWARD CARD's pictures are only downloaded when the card is OPENED
+   *     (measured 2026-10-09: clicking the card wrote `Rec/<id>/Img/0..4`).
+   *
+   * Both were "ask the human to click it" until 2026-10-10, when the click became a tool
+   * (`.agents/notes/implemented/feature/2026-10-10-wechat-message-click-tool.md`). This is
+   * the same shape as the image upgrade - pay one click, wait for the bytes, re-read - and
+   * it runs BEFORE delivery, because a message already handed over as "no body on disk"
+   * cannot be repaired inside its own turn.
+   *
+   * Whichever kind it is, the rules are the same:
+   *
+   *   * only when something is actually missing (a cover, or a card whose pictures are all
+   *     on disk, costs nothing);
+   *   * at most one foreground click per chat per cooldown, and none at all when the click
+   *     callback is absent (no CUA writer);
+   *   * the re-read is what decides: a click that produced nothing is reported as such and
+   *     the message keeps its honest wording.
+   */
+  async expandPendingMedia(snapshots, { maxWaitMs = 0 } = {}) {
+    if (!this.expandFetch) {
+      return snapshots;
+    }
+    const stale = snapshots.filter((snapshot, index) => (
+      Array.isArray(snapshot?.messages)
+      && snapshot.messages.some((message) => expandableReason(message))
+      && !this.isExpandFetchCoolingDown(index, snapshot)
+    ));
+    if (!stale.length) {
+      return snapshots;
+    }
+    const fetched = snapshots.slice();
+    const deadline = Date.now() + Math.max(0, maxWaitMs);
+    for (const snapshot of stale) {
+      const index = snapshots.indexOf(snapshot);
+      const peer = normalizeText(snapshot?.displayName) || normalizeText(snapshot?.chatUsername);
+      const talker = normalizeText(snapshot?.talker) || normalizeText(snapshot?.chatUsername);
+      let current = snapshot;
+      try {
+        const targets = (snapshot.messages || [])
+          .map((message) => ({ message, reason: expandableReason(message) }))
+          .filter((entry) => entry.reason);
+        const clicked = await this.expandFetch(peer, talker, targets);
+        if (clicked === false) {
+          this.logger.warn?.(`[cyberboss] wechat-db expand fetch unavailable chat=${peer}`);
+        } else {
+          this.markExpandFetchAttempt(index, snapshot);
+          for (;;) {
+            await sleep(this.expandFetchWaitMs);
+            const fresh = await this.worker.snapshots({ chats: [talker], limit: this.historyLimit });
+            const refreshed = Array.isArray(fresh?.chats) ? fresh.chats[0] : null;
+            if (!refreshed) {
+              break;
+            }
+            current = this.mergeUpgrade(current, refreshed);
+            if (!stillExpandable(current) || Date.now() >= deadline) {
+              break;
+            }
+          }
+        }
+      } catch (error) {
+        this.logger.warn?.(`[cyberboss] wechat-db expand fetch failed chat=${peer}: ${error.message}`);
+      }
+      fetched[index] = current;
+      this.reportExpandFetch(peer, snapshot, current);
+    }
+    return fetched;
+  }
+
+  /** What an expand attempt did, said out loud either way. */
+  reportExpandFetch(peer, before, after) {
+    const videos = (list) => (list || []).filter((m) => normalizeText(m?.kind) === "video");
+    let improved = 0;
+    const afterById = new Map((after.messages || []).map((message) => [normalizeText(message?.id), message]));
+    for (const message of after.messages || []) {
+      const before_ = (before.messages || []).find((m) => normalizeText(m?.id) === normalizeText(message?.id));
+      if (!before_) {
+        continue;
+      }
+      const videoFixed = normalizeText(message?.kind) === "video"
+        && normalizeText(before_.videoQuality) === "missing"
+        && normalizeText(message.videoQuality) === "original";
+      const cardFixed = Number(before_.cardPicturesMissing || 0) > 0
+        && Number(message.cardPicturesMissing || 0) < Number(before_.cardPicturesMissing || 0);
+      if (videoFixed || cardFixed) {
+        improved += 1;
+      }
+    }
+    this.stats.videoFetches += 1;
+    if (improved) {
+      this.stats.videoFetched += improved;
+    }
+    const stuck = (after.messages || []).filter(expandableReason);
+    this.logger.log?.(
+      `[cyberboss] wechat-db expand fetch chat=${peer} improved=${improved} `
+      + `stuck=${stuck.length} videos=${videos(after.messages).length} waitedMs=${this.expandFetchWaitMs}`
+    );
+    if (stuck.length) {
+      this.logger.warn?.(
+        `[cyberboss] wechat-db expand fetch chat=${peer} still incomplete after ${this.expandFetchWaitMs}ms: `
+        + `${stuck.length} message(s) - ${stuck.map((m) => expandableReason(m)).join(", ")}; `
+        + "the click produced nothing (client refused, or no foreground)"
+      );
+    }
+  }
+
+  isExpandFetchCoolingDown(index, snapshot) {
+    const key = normalizeText(snapshot?.talker) || normalizeText(snapshot?.chatUsername) || String(index);
+    const last = Number(this.expandFetchAt.get(key) || 0);
+    return Date.now() - last < this.expandFetchCooldownMs;
+  }
+
+  markExpandFetchAttempt(index, snapshot) {
+    const key = normalizeText(snapshot?.talker) || normalizeText(snapshot?.chatUsername) || String(index);
+    this.expandFetchAt.set(key, Date.now());
+  }
+
+  /**
    * Fold a re-read into the snapshot it came from.
    *
    * A picture this side declares a preview is replaced by the re-read whenever the
@@ -293,6 +434,14 @@ class WechatDbInboxSource {
       const old = previous.get(id);
       if (old && normalizeText(old.imageQuality) === "thumbnail"
         && normalizeText(message.imageQuality) === "thumbnail") {
+        improved.set(id, old);
+      } else if (old && (normalizeText(old.videoQuality) === "missing"
+        || normalizeText(old.videoQuality) === "cover")
+        && normalizeText(message.videoQuality) !== "original") {
+        // A video still without a body - `missing` OR `cover` - keeps the earlier object,
+        // which at least carries the attachment and its wording. Without this the re-read
+        // (whose whole point was to find the BODY) could replace a message that had a
+        // usable attachment with one that has none.
         improved.set(id, old);
       } else {
         improved.set(id, message);
@@ -605,6 +754,11 @@ class WechatDbInboxSource {
     // picture budget. That wait belongs after delivery, because delivery is what
     // triggers the acknowledgement ("处理中").
     snapshots = await this.upgradeThumbnailImages(snapshots);
+    // A video whose body the client never downloaded: click its bubble once. This is a
+    // CLICK, not a wait - WeChat only fetches a received video when it is played - and it
+    // is bounded by the per-chat cooldown so a client that refuses cannot be clicked at
+    // forever. Runs after the image upgrade so the two never contend for the foreground.
+    snapshots = await this.expandPendingMedia(snapshots);
     for (const failure of failures) {
       this.logger.warn?.(`[cyberboss] wechat-db inbox could not read a chat: ${failure}`);
     }
@@ -939,6 +1093,41 @@ function stillPreview(snapshot) {
 }
 
 /**
+ * Why this message needs a click in the client, or "" when it does not.
+ *
+ * Two shapes, one question: "would clicking this bubble bring bytes to disk?" A received
+ * video says yes until the client has played it, and a merged-forward card says yes while
+ * any of its pictures is missing - those pictures are only downloaded when the card is
+ * opened (measured 2026-10-09).
+ */
+function expandableReason(message) {
+  // `localId` is a NUMBER on a snapshot but a string on a delivered message, and
+  // `normalizeText` only accepts strings - which is how the first version produced
+  // "video  without a body" in the tests. One helper, used for both.
+  const idOf = (value) => (value === undefined || value === null ? "" : String(value));
+  if (normalizeText(message?.kind) === "video") {
+    const quality = normalizeText(message?.videoQuality);
+    // `cover` counts as incomplete: the reader hands over WeChat's thumbnail when the
+    // client has not written the body, and the whole point of the click is to turn that
+    // into `original`. Measured 2026-10-10 13:48: a fresh 16s video arrived as `cover`
+    // (the cover lands with the message) and the first version of this check - which only
+    // looked for `missing` - would have left it as a 224x398 still frame.
+    if (quality === "missing" || quality === "cover") {
+      return `video ${idOf(message?.localId)} without a body (${quality})`;
+    }
+  }
+  if (Number(message?.cardPicturesMissing || 0) > 0 && normalizeText(message?.cardTitle)) {
+    return `card ${idOf(message?.localId)} missing ${message.cardPicturesMissing} picture(s)`;
+  }
+  return "";
+}
+
+/** Is anything in this snapshot still waiting for a click? */
+function stillExpandable(snapshot) {
+  return (snapshot?.messages || []).some((message) => Boolean(expandableReason(message)));
+}
+
+/**
  * Every row this poll saw, in order, with the routing facts each one needs.
  *
  * A flat list rather than a per-snapshot loop: the delivery order is what decides
@@ -1066,6 +1255,16 @@ function normalizeSnapshotMessage(value) {
     // attachment persistence takes it from here; dropping it would turn every
     // picture back into the "[图片]" the operator complained about.
     attachments: normalizeLocalAttachments(value.attachments),
+    // A video's three states (`original` / `cover` / `missing`) and a merged-forward
+    // card's picture census. Both are what `expandableReason()` decides on, and both
+    // reach the delivered message - the model is told whether the body is here, and the
+    // operator can tell "played" from "never downloaded" in the log.
+    videoQuality: normalizeText(value.videoQuality),
+    videoSource: normalizeText(value.videoSource),
+    videoFile: normalizeText(value.videoFile),
+    cardTitle: normalizeText(value.cardTitle),
+    cardPictures: toInt(value.cardPictures),
+    cardPicturesMissing: toInt(value.cardPicturesMissing),
   };
 }
 

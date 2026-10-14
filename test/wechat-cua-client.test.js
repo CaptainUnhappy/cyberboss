@@ -34,6 +34,11 @@ function fakeDriver(script) {
   // These scripts assert the ladder step by step, so the window state is declared
   // rather than probed (the probe is its own driver call).
   session.windowMinimized = () => false;
+  // The zero-foreground rung spawns PowerShell against a real pid; a scripted driver
+  // has no such process, so this harness DECLARES the rung absent instead of letting
+  // the client discover it by spawning a helper that cannot work. Tests that exercise
+  // the rung override this on their own session.
+  session.sendReturnViaWindowMessage = () => ({ ok: false, error: "declared absent in this harness" });
   session.call = (tool, args) => {
     calls.push({ tool, args });
     const next = script.shift();
@@ -64,6 +69,9 @@ test_conversation_already_open();
 test_switches_only_after_background_fails();
 test_refuses_to_claim_success_when_the_row_never_appears();
 test_send_reports_success_from_the_preview_row();
+test_the_send_prefers_the_zero_foreground_window_message();
+test_a_swallowed_window_message_is_not_believed();
+test_a_failed_window_message_falls_back_to_the_foreground_ladder();
 test_text_that_landed_is_remembered_before_the_send_is_attempted();
 
 /**
@@ -81,6 +89,9 @@ function test_text_that_landed_is_remembered_before_the_send_is_attempted() {
   const calls = [];
   const session = new CuaSession("test");
   session.windowMinimized = () => false;
+  // This session drives the foreground ladder on purpose (it asserts the crash window
+  // between the write and the verdict), so declare the zero-foreground rung absent.
+  session.sendReturnViaWindowMessage = () => ({ ok: false, error: "declared absent in this harness" });
   let crashOnNewline = true;
   // Phase 1 answers, then phase 2 (the second attempt) continues in the same script.
   const script = [
@@ -179,6 +190,99 @@ function test_refuses_to_claim_success_when_the_row_never_appears() {
     "a click that changes nothing must not be reported as a switch"
   );
   console.log("ok   a no-op click is not mistaken for a switch");
+}
+
+function test_the_send_prefers_the_zero_foreground_window_message() {
+  // The synchronous WM_KEYDOWN rung is the only one that does not steal the
+  // foreground (measured 2026-10-12: composer emptied, GetForegroundWindow was a
+  // different window). When a session can deliver it, it must be used first and NO
+  // foreground keystroke, button click or press_key may be issued at all.
+  const text = "zero-foreground";
+  const { session, calls } = fakeDriver([
+    // open: already on the right conversation (its snapshot also carries the composer)
+    { tool: "get_window_state", reply: snapshot([row("文件传输助手"), box("文件传输助手"), searchBox()]) },
+    // type (unchanged: the write was already a background UIA call)
+    { tool: "type_text", reply: { route: "accessibility", effect: "confirmed" } },
+    { tool: "get_window_state", reply: snapshot([row("文件传输助手"), box("文件传输助手", text), searchBox()]) },
+    // the rung's own evidence probe: the composer let the text go
+    { tool: "get_window_state", reply: snapshot([row("文件传输助手"), box("文件传输助手"), searchBox()]) },
+    // verify: the preview row now carries it
+    { tool: "get_window_state", reply: snapshot([row(`文件传输助手 ${text} 13:21`), box("文件传输助手"), searchBox()]) },
+  ]);
+  let asked = null;
+  session.sendReturnViaWindowMessage = (pid) => {
+    asked = pid;
+    return { ok: true, output: "hk=10421038 vk=13 wechat_foreground=False", wechatForeground: false };
+  };
+  const result = sendMessage(TARGET, "文件传输助手", text, { session });
+  assert.strictEqual(asked, TARGET.pid, "the rung is asked for the window's own process");
+  assert.strictEqual(result.ok, true, `expected ok, got ${result.verify}`);
+  const sendStep = result.steps.find((s) => s.step === "send");
+  assert.strictEqual(sendStep.via, "background-window-message");
+  assert.strictEqual(sendStep.outcome.mode, "background");
+  const foreground = calls.filter((c) => c.args && c.args.delivery_mode === "foreground");
+  assert.strictEqual(foreground.length, 0, "not one foreground delivery may be issued");
+  assert.strictEqual(calls.some((c) => c.tool === "type_text" && c.args.text === "\n"), false,
+    "the foreground newline must not run when the window message worked");
+  console.log("ok   the send prefers the zero-foreground window message");
+}
+
+function test_a_swallowed_window_message_is_not_believed() {
+  // "The helper ran" is not evidence that the message went out: with a minimized or
+  // unfocused window WeChat swallows the key. Measured 2026-10-12 on the live channel:
+  // the ack 处理中 was typed, the rung reported success, and the text stayed in a real
+  // conversation as a draft. The composer is the judge, so this test models it: a
+  // stateful fake where ONLY the foreground newline empties the box.
+  const text = "swallowed-text";
+  const session = new CuaSession("test");
+  const calls = [];
+  let boxValue = "";
+  let sent = false;
+  session.windowMinimized = () => false;
+  session.sendReturnViaWindowMessage = () => ({ ok: true, output: "hk=1 vk=13 wechat_foreground=False", wechatForeground: false });
+  session.call = (tool, args) => {
+    calls.push({ tool, args });
+    if (tool === "get_window_state") {
+      const label = sent ? `文件传输助手 ${text} 13:21` : "文件传输助手";
+      return snapshot([row(label), box("文件传输助手", boxValue), searchBox()]);
+    }
+    if (tool === "type_text" && args.text === "\n") {
+      sent = true;
+      boxValue = "";
+      return { route: "synthetic_events", effect: "unverifiable" };
+    }
+    if (tool === "type_text") {
+      boxValue = args.text;
+      return { route: "accessibility", effect: "confirmed" };
+    }
+    return { route: "accessibility", effect: "unverifiable" };
+  };
+  const result = sendMessage(TARGET, "文件传输助手", text, { session });
+  assert.strictEqual(result.ok, true, `expected the foreground ladder to deliver, got ${result.verify}`);
+  assert.strictEqual(result.steps.find((s) => s.step === "send").via, "foreground-newline",
+    "a swallowed window message must not be mistaken for a send");
+  assert.ok(calls.some((c) => c.tool === "type_text" && c.args.text === "\n"),
+    "the foreground newline has to be the rung that delivers");
+  console.log("ok   a window message the client swallowed is not believed (the box is the judge)");
+}
+
+function test_a_failed_window_message_falls_back_to_the_foreground_ladder() {
+  // A helper that cannot run (no PowerShell, missing script, no window) must not lose
+  // the reply: the ladder below still has to deliver it.
+  const text = "fallback-text";
+  const { session, calls } = fakeDriver([
+    { tool: "get_window_state", reply: snapshot([row("文件传输助手"), box("文件传输助手"), searchBox()]) },
+    { tool: "type_text", reply: { route: "accessibility", effect: "confirmed" } },
+    { tool: "get_window_state", reply: snapshot([row("文件传输助手"), box("文件传输助手", text), searchBox()]) },
+    { tool: "type_text", reply: { route: "synthetic_events", effect: "unverifiable" } },
+    { tool: "get_window_state", reply: snapshot([row(`文件传输助手 ${text} 13:21`), box("文件传输助手"), searchBox()]) },
+  ]);
+  session.sendReturnViaWindowMessage = () => ({ ok: false, error: "powershell unavailable" });
+  const result = sendMessage(TARGET, "文件传输助手", text, { session });
+  assert.strictEqual(result.ok, true, `expected the ladder to deliver, got ${result.verify}`);
+  const sendStep = result.steps.find((s) => s.step === "send");
+  assert.strictEqual(sendStep.via, "foreground-newline");
+  console.log("ok   a window-message failure falls back to the foreground ladder");
 }
 
 function test_send_reports_success_from_the_preview_row() {

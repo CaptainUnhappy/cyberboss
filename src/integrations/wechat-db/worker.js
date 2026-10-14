@@ -24,6 +24,8 @@ const path = require("node:path");
 const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
 const DEFAULT_RESTART_COOLDOWN_MS = 5_000;
 const STDERR_LINES_KEPT = 20;
+// How long a kill() gets before the worker admits the process is still there.
+const KILL_VERIFY_MS = 3_000;
 
 class WechatDbWorker {
   /**
@@ -34,6 +36,7 @@ class WechatDbWorker {
    * @param {object} [options.logger]
    * @param {number} [options.requestTimeoutMs]
    * @param {number} [options.restartCooldownMs]
+   * @param {number} [options.killVerifyMs] how long a kill gets before it is reported
    * @param {Function} [options.spawnImpl]  injected for tests
    */
   constructor({
@@ -43,6 +46,7 @@ class WechatDbWorker {
     logger = console,
     requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
     restartCooldownMs = DEFAULT_RESTART_COOLDOWN_MS,
+    killVerifyMs = KILL_VERIFY_MS,
     spawnImpl = spawn,
   } = {}) {
     this.pythonCommand = pythonCommand;
@@ -51,6 +55,7 @@ class WechatDbWorker {
     this.logger = logger;
     this.requestTimeoutMs = requestTimeoutMs;
     this.restartCooldownMs = restartCooldownMs;
+    this.killVerifyMs = killVerifyMs;
     this.spawnImpl = spawnImpl;
     this.child = null;
     this.pending = new Map();
@@ -60,6 +65,7 @@ class WechatDbWorker {
     this.lastExit = null;
     this.lastSpawnAt = 0;
     this.starts = 0;
+    this.lastKillReason = "";
     this.stopping = false;
   }
 
@@ -88,7 +94,14 @@ class WechatDbWorker {
     this.child = child;
     this.starts += 1;
     this.lastSpawnAt = Date.now();
+    this.lastKillReason = "";
     this.buffer = "";
+    // Spawning used to leave no trace in the service log: the reader could be
+    // replaced six times overnight while the only visible artefact was a snapshot
+    // cache that had stopped changing. `starts` counts them for this worker.
+    this.logger.log?.(
+      `[cyberboss] wechat-db reader started pid=${child.pid ?? "?"} start=#${this.starts}`
+    );
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => this.consume(chunk));
     if (child.stderr) {
@@ -99,6 +112,13 @@ class WechatDbWorker {
     child.on("exit", (code, signal) => {
       this.lastExit = { code, signal, at: new Date().toISOString() };
       this.child = null;
+      // Who ended it, and how: without this line "the reader was replaced" and
+      // "the reader died on its own" are the same story to whoever reads the log.
+      const why = this.lastKillReason || (this.stopping ? "stopping" : "unexpected");
+      this.logger.warn?.(
+        `[cyberboss] wechat-db reader exited pid=${child.pid ?? "?"} `
+        + `code=${code} signal=${signal || "none"} (${why})`
+      );
       // Every in-flight request belongs to the process that just died; failing
       // them loudly is what turns "no messages" into "the reader is not there".
       this.failAll(`reader exited (code=${code} signal=${signal || "none"})`);
@@ -230,6 +250,7 @@ class WechatDbWorker {
   kill(reason = "stop") {
     const child = this.child;
     this.child = null;
+    this.lastKillReason = reason;
     this.failAll(`reader killed (${reason})`);
     if (!child) {
       return;
@@ -238,6 +259,20 @@ class WechatDbWorker {
       child.kill();
     } catch {
       /* already gone */
+    }
+    // A kill that does not take is how an orphan is born: the worker has already
+    // dropped its reference, so nothing downstream would ever notice that a reader
+    // is still holding the snapshot cache - and blocking every later re-decrypt
+    // with WinError 5. Say it out loud instead of leaking silently.
+    const verify = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        this.logger.warn?.(
+          `[cyberboss] wechat-db reader kill did not take: pid=${child.pid ?? "?"} reason=${reason}`
+        );
+      }
+    }, this.killVerifyMs);
+    if (typeof verify.unref === "function") {
+      verify.unref();
     }
   }
 
@@ -252,6 +287,7 @@ class WechatDbWorker {
       return { stopped: true, how: "not-running" };
     }
     let how = "asked";
+    this.lastKillReason = "stop-requested";
     try {
       await this.request({ cmd: "stop" }, { timeoutMs: graceMs });
     } catch {
@@ -265,8 +301,10 @@ class WechatDbWorker {
   describe() {
     return {
       running: this.running,
+      pid: this.child?.pid ?? null,
       starts: this.starts,
       lastExit: this.lastExit,
+      lastKillReason: this.lastKillReason,
       stderrTail: [...this.stderrTail],
     };
   }

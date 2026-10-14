@@ -484,6 +484,48 @@ test("routine canary requires five minutes of desktop input idle and fails close
   assert.match(source, /Invoke-PostRepairCanaryVerification[\s\S]+?Test-CanaryIdleGate -Snapshot \$Snapshot/u);
 });
 
+// Measured 2026-10-14: the desktop was in use (so the canary idle gate refused) while
+// WeChat had been quiet for hours (so the "recent user" deferral did not apply). Every
+// canary branch was skipped, which left the last COMPLETED result - action="failed",
+// repairable=true - sitting in the snapshot as if it were a fresh observation. It
+// confirmed twice and executed a Restart at 04:14Z that stopped the 8776 bridge for
+// nothing; the same fingerprint woke the repair session again at 05:59Z while the
+// channel was verified healthy.
+test("a canary that was not probed this heartbeat is unverified, never a fresh failure", {
+  skip: process.platform !== "win32",
+}, (t) => {
+  const stateDir = tempDir(t);
+  const result = invokeLibrary([
+    "$canary=[ordered]@{healthy=$false;status='failed';action='failed';runId='b6fb2b13-5179-4cc3-b13a-e6795202757e';triggerLocalId='65';replyLocalId='66';quietWindowMs=0;cursorCommittedAt='';lastAttemptAt='2026-10-14T02:59:09.340Z';lastSuccessAt='2026-10-13T02:50:12.687Z';lastFailureAt='2026-10-14T02:59:09.340Z';nextDueAt='2026-10-15T01:53:32.502Z';consecutiveFailures=6;error='could not open Ally';detail='';attempted=$true;repairable=$true};",
+    "$snapshot=[pscustomobject]@{healthy=$false;cyberboss=[pscustomobject]@{alive=$true};appServer=[pscustomobject]@{alive=$true;ready=$true};weflow=[pscustomobject]@{ready=$true};uiaBridge=[pscustomobject]@{alive=$true;health=$true;ready=$true};weixin=[pscustomobject]@{alive=$true};sendSource='azzy';inboxQueue=[pscustomobject]@{healthy=$true;pendingCount=0;outgoingPoll=[pscustomobject]@{ready=$true;healthy=$true}};pendingInbound=[pscustomobject]@{healthy=$true;pendingCount=0};deferredReplies=[pscustomobject]@{healthy=$true;pendingCount=0};activity=[pscustomobject]@{healthy=$true;ready=$true;idle=$true;activeTurnCount=0;turnGateCount=0;activeDeliveryCount=0;pendingInboundCount=0;userIdleSeconds=900};desktopInput=[pscustomobject]@{ready=$true;idle=$false;desktopIdleSeconds=12;reason='desktop_recent_input'};replyObligations=[pscustomobject]@{healthy=$true;openCount=0};mainDelivery=[pscustomobject]@{healthy=$true};canary=$canary};",
+    "$failedBefore=@(Get-WatchdogFailedComponents -Snapshot $snapshot) -join ',';",
+    "Set-SnapshotStoredCanaryUnverified -Snapshot $snapshot -Canary $canary -Blockers @(Get-CanaryIdleGateBlockers -Snapshot $snapshot);",
+    "$failedAfter=@(Get-WatchdogFailedComponents -Snapshot $snapshot) -join ',';",
+    "$value=[ordered]@{healthy=$snapshot.canary.healthy;status=$snapshot.canary.status;action=$snapshot.canary.action;attempted=$snapshot.canary.attempted;repairable=$snapshot.canary.repairable;detail=$snapshot.canary.detail;failedBefore=$failedBefore;failedAfter=$failedAfter;deferredOnly=(Test-CanaryDeferredOnly -Failed @('canary') -Canary $snapshot.canary);verificationPending=(Test-CanaryVerificationPending -Snapshot $snapshot)};$value|ConvertTo-Json -Compress",
+  ].join(" "), stateDir);
+
+  assert.equal(result.failedBefore, "canary", "the stored failure is what the snapshot used to read as");
+  assert.equal(result.failedAfter, "", "an unprobed canary must not be attributed as a repairable failure");
+  assert.equal(result.healthy, null, "unknown is neither success nor failure");
+  assert.equal(result.status, "deferred_no_probe");
+  assert.equal(result.action, "stored_unverified");
+  assert.equal(result.attempted, false);
+  assert.equal(result.repairable, false, "a scheduler wait must never authorize a restart");
+  assert.match(result.detail, /desktop_recent_input/u, "the status says which gate refused");
+  assert.equal(result.deferredOnly, true);
+  assert.equal(result.verificationPending, true, "the heartbeat reports verification_pending and plans no repair");
+
+  // The heartbeat's canary branch chain must end with that explicit label, and it must
+  // run before any repair planning can read the failed-component list.
+  const source = fs.readFileSync(watchdogPath, "utf8");
+  const recentUser = source.indexOf('$deferredCanary.action = "deferred_recent_user"');
+  const fallThrough = source.indexOf("Set-SnapshotStoredCanaryUnverified", recentUser);
+  const planning = source.indexOf("$failed = @(Get-WatchdogFailedComponents -Snapshot $snapshot)", recentUser);
+  assert.ok(recentUser > 0);
+  assert.ok(fallThrough > recentUser, "the canary branch chain must label the unprobed stored result");
+  assert.ok(planning > fallThrough, "the label must be applied before repair planning reads the snapshot");
+});
+
 // A repair calls Ensure-AzzySource right after (re)starting the UIA bridge. The
 // bridge is contacted with a 3 second per-request timeout, so a bridge that has
 // not started listening yet failed the first call, which aborted the repair and
@@ -1255,6 +1297,7 @@ test("every sole deferred canary action leaves global failure confirmations unch
     "demand_blocked",
     "not_due",
     "obligation_wait",
+    "stored_unverified",
     "target_changed_pending",
     "target_verification_budget_wait",
     "urgent_budget_wait",

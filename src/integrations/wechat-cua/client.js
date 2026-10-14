@@ -194,6 +194,26 @@ function isWindowMinimized(res) {
 const WECHAT_TITLE = /微信|Weixin|WeChat/i;
 
 /**
+ * The client's own executable name, as `list_windows` reports it in `app_name`.
+ *
+ * Measured 2026-10-14: the desktop carried a harness window titled
+ * "清理微信更新升级包 — DeepSeek Harness" (1920x1020, app_name "DeepSeek Harness.exe")
+ * next to the real client ("微信", 1107x866, app_name "Weixin.exe"). The harness has a
+ * session list and an input box of its own, so it scored a perfect chat structure and
+ * WON the pick: every send then went to a window with no "Ally" row, and the canary
+ * reported `no conversation row matching "Ally" in the chat list` while the client sat
+ * logged in and reachable. A title that merely mentions 微信 is not evidence of the
+ * client; owning the client binary is.
+ */
+const WECHAT_APP = /^(weixin|wechat)\.exe$/i;
+
+/** True when the driver told us this window belongs to the WeChat client binary. */
+function isWeChatClientWindow(win) {
+  const app = String(win?.app_name || "").trim();
+  return app ? WECHAT_APP.test(app) : false;
+}
+
+/**
  * The two fields every driver call accepts for addressing a window.
  *
  * This exists because the client rejects unknown arguments outright
@@ -480,10 +500,15 @@ function findWeChatWindow(session = new CuaSession()) {
   }
   const all = res.windows || res._legacy_windows || [];
   const byTitle = all.filter((w) => WECHAT_TITLE.test(w.title || ""));
+  // Any window of the client binary beats a title match. Drivers that do not report
+  // `app_name` (and the legacy CLI transport) leave this list empty, in which case the
+  // old title-only rule stands - weaker, but never worse than what shipped before.
+  const byApp = byTitle.filter(isWeChatClientWindow);
+  const pool = byApp.length > 0 ? byApp : byTitle;
   const area = (w) => (w.bounds ? w.bounds.width * w.bounds.height : (w.width || 0) * (w.height || 0));
-  const scored = byTitle.map((w) => ({ w, score: chatWindowScore(session, w) }));
+  const scored = pool.map((w) => ({ w, score: chatWindowScore(session, w) }));
   const structural = scored.filter((item) => item.score > 0).sort((a, b) => b.score - a.score)[0];
-  const hit = (structural ? structural.w : null) || byTitle.sort((a, b) => area(b) - area(a))[0];
+  const hit = (structural ? structural.w : null) || pool.sort((a, b) => area(b) - area(a))[0];
   if (!hit) {
     const error = new Error(
       `no WeChat window in the driver's window list (${all.length} window(s) visible, none titled like WeChat)`
@@ -500,7 +525,10 @@ function findWeChatWindow(session = new CuaSession()) {
     // Which window this is, and whether it looked like the client: the difference
     // between "the chat window" and "a popup of the same title" is worth logging.
     matchedBy: structural ? "chat-structure" : "largest-window",
-    candidates: byTitle.length,
+    candidates: pool.length,
+    // How many windows the title filter admitted, whether or not they survived the
+    // binary filter. This is the number that tells the two apart in a later log.
+    titleCandidates: byTitle.length,
   };
 }
 
@@ -731,6 +759,55 @@ function forgetLeftover(chatLabel) {
  *   show the text. Returns ok:false rather than throwing when the send cannot be
  *   confirmed, because the caller (the bot) has to decide about retrying.
  */
+/**
+ * Zero-foreground return: deliver the key with a SYNCHRONOUS window message.
+ *
+ * Why this exists as its own rung
+ * ------------------------------
+ * Every other rung costs a foreground steal: the newline (`type_text "\n"`) holds the
+ * foreground for ~125ms, the send-button click ~124ms plus ~1.9s of call time, and the
+ * mode-less press is worse than useless (it reports success and sends nothing). A
+ * synchronous `SendMessageW(WM_KEYDOWN/WM_KEYUP, VK_RETURN)` goes straight to the window
+ * procedure; WeChat 4.x is a single-HWND Qt window, so Qt routes the key to its own
+ * focused widget and never checks whether the window is foreground.
+ *
+ * Measured 2026-10-12 on WeChat 4.1.11.55: the composer emptied and an in-process
+ * observer of the protobuf serialize core captured `SendMsgRequestNew` carrying the
+ * exact text, while `GetForegroundWindow()` was a different window. The same day, the
+ * driver's own background click on the send button was accepted by UIA and ignored by
+ * WeChat - the composer kept the text - which is why this rung is a window message and
+ * not a driver delivery mode.
+ *
+ * Overrides: set `session.sendReturnViaWindowMessage` to inject one (tests), or
+ * `CYBERBOSS_CUA_WINDOW_MESSAGE=off` to take this rung out entirely.
+ */
+const WINDOW_MESSAGE_HELPER = process.env.CUA_WINDOW_MESSAGE_HELPER
+  || path.join(__dirname, "..", "..", "..", "scripts", "windows", "sendmessage-key.ps1");
+const WINDOW_MESSAGE_DISABLED = /^(off|0|false)$/i.test(process.env.CYBERBOSS_CUA_WINDOW_MESSAGE || "");
+
+function defaultSendReturnViaWindowMessage(pid) {
+  try {
+    const out = execFileSync("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+      "-File", WINDOW_MESSAGE_HELPER, "-TargetPid", String(pid), "-Vk", "13",
+    ], { encoding: "utf8", windowsHide: true, timeout: 20000 });
+    const text = String(out).trim();
+    return { ok: true, output: text, wechatForeground: /wechat_foreground=True/.test(text) };
+  } catch (error) {
+    return { ok: false, error: String(error && error.message ? error.message : error).slice(0, 200) };
+  }
+}
+
+/** Shape a window-message result like a driver answer, for `outcome()`. */
+function windowMessageRung(result) {
+  return {
+    route: "window-message",
+    delivery: { mode: "background" },
+    effect: result.wechatForeground ? "foreground" : "background",
+    verified: true,
+  };
+}
+
 function sendMessage(target, chatLabel, text, { session = new CuaSession(), settleMs = 1800, requireForegroundType = false, allowForegroundSwitch = true } = {}) {
   const steps = [];
   // Every step carries its own wall-clock offset: without it, a 7-second send looks
@@ -937,8 +1014,35 @@ function sendMessage(target, chatLabel, text, { session = new CuaSession(), sett
    * the mode-less press is never used because "reported sent, still in the box" is the
    * worst of the four.
    */
-  function deliverReturn(snapshotForButton, { skipNewline = false } = {}) {
+  function deliverReturn(snapshotForButton, { skipNewline = false, skipWindowMessage = false } = {}) {
     const box = elements(snapshotForButton).find(isEdit);
+
+    // Zero-foreground rung first. A synchronous WM_KEYDOWN reaches Qt's own focused
+    // widget without the window being foreground (measured 2026-10-12: composer
+    // emptied, wire observer saw the exact text, GetForegroundWindow was elsewhere).
+    //
+    // "The helper ran" is NOT evidence that the message went out: with the window
+    // minimized or the composer not holding Qt's focus, WeChat swallows the key.
+    // Measured 2026-10-12 on the live channel: the ack "处理中" was typed, this rung
+    // reported success, the foreground rungs were skipped, and the text stayed in a
+    // real conversation as a draft. So the composer is the judge here too - the rung
+    // only counts when the text it was told to send is gone.
+    if (!WINDOW_MESSAGE_DISABLED && !skipWindowMessage) {
+      const deliver = typeof session.sendReturnViaWindowMessage === "function"
+        ? session.sendReturnViaWindowMessage
+        : defaultSendReturnViaWindowMessage;
+      const viaWindow = deliver(target.pid);
+      if (viaWindow && viaWindow.ok) {
+        const probe = currentConversation(session, target);
+        if (String(probe.box?.value ?? "") !== text) {
+          return { via: "background-window-message", res: windowMessageRung(viaWindow) };
+        }
+        // Swallowed by a minimized/unfocused window: fall through to the rungs that
+        // always worked, rather than leaving an unsent draft behind.
+      }
+      // A helper that could not even run (missing script, no PowerShell, no window)
+      // is not a reason to give up either: same fall-through.
+    }
     // The newline is one rung, and a refusal is reported as-is so the caller retries
     // it from a NEW snapshot (dead tokens kill the button rung too, so falling through
     // inside this call would only burn the retry).

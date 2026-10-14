@@ -421,8 +421,9 @@ def decrypt_database(
             )
 
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_suffix(dst.suffix + ".part")
-    # 上次失败可能留下同名 .part（被占用时删不掉，忽略即可）
+    # 临时文件名带 pid：两个写入者并发解密同一个库时，各自的半成品不能叫同一
+    # 个名字——否则 A 的 os.replace 可能把 B 正写到一半的文件发布成"新快照"。
+    tmp = dst.with_name(f"{dst.name}.{os.getpid()}.part")
     try:
         tmp.unlink()
     except OSError:
@@ -454,7 +455,7 @@ def decrypt_database(
 
 def decrypt_to_bytes(src: Path, key_hex: str, *, merge_wal_file: bool = True) -> bytes:
     """解密到内存（供少量查询使用）。"""
-    tmp = src.with_suffix(src.suffix + ".mem")
+    tmp = src.with_name(f"{src.name}.{os.getpid()}.mem")
     try:
         decrypt_database(src, tmp, key_hex, merge_wal_file=merge_wal_file)
         return tmp.read_bytes()
