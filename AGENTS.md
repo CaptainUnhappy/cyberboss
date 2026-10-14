@@ -1,6 +1,6 @@
 # Agent 约定 — cyberboss
 
-本文件是给在本仓库里干活的 coding agent 的强制契约。目前只收录一项：**决策笔记纪律**（装自 `.agents/skills/write-notes-like-deepseek/`，方法提炼自 DeepSeek Harness 的工程实践）。完整契约见 `.agents/skills/write-notes-like-deepseek/SKILL.md`。
+本文件是给在本仓库里干活的 coding agent 的强制契约。当前收录三节：**决策笔记纪律**（装自 `.agents/skills/write-notes-like-deepseek/`，方法提炼自 DeepSeek Harness 的工程实践，完整契约见该目录 `SKILL.md`）、**微信提醒走 ios-notify**、**安全任务走 reverse-skill 路由**。
 
 ## 重要改动必须留笔记
 
@@ -43,3 +43,15 @@ npm run check-anchors    # 软报告，不阻断
 ## 常驻规则：微信里的「提醒」走 ios-notify
 
 用户在微信里要求「提醒 / 通知 / 别让我忘了 / 设个日程提醒」时，**必须**调用 ios-notify skill（.agents/skills/ios-notify/SKILL.md），把提醒真正写进他的 iPhone 日历，而不是只用文字答应。
+
+## 常驻规则：逆向 / 渗透 / 安全分析走 reverse-skill 路由
+
+`.agents/skills/reverse-skill/` 是本项目 vendored 的安全任务技能路由包（`zhaoxuya520/reverse-skill` v1.0.1，MIT；该目录被 `.gitignore` 忽略，更新与重装命令写在忽略条目注释里）。任务命中 APK / 二进制 / 前端 JS / 固件 / 样本 / 渗透 / CTF 等关键词时，**先路由再动手**，不要凭记忆猜工具链：
+
+1. **路由到 PRIMARY**：
+   `powershell -NoProfile -ExecutionPolicy Bypass -File .agents/skills/reverse-skill/skills/scripts/master-route.ps1 -Hint "<任务>"`
+2. **先过授权门**：`skills/scripts/case-init.ps1 -Hint "<任务>"` 生成 `work/<case>/scope.md`；`auth.status=granted`（本地离线样本走 `offline-sample` preset + 明确 sample）之前，禁止对目标 ACT，`-Force` 不得绕过。
+3. **执行 PRIMARY**：打开路由结果指向的 `SKILL.md`，按它的 ACTION REQUIRED 走；结论用 Evidence→Finding→Path 链（`skills/ops/`）。
+4. **工具路径只认 `skills/tool-index.md`**（本机扫描产物）；换机或装了新工具后用 `refresh-tool-index.ps1` 重扫，缺工具走 `bootstrap-reverse.ps1` 的清单能力。
+
+包内的 `AGENTS.md` / `CLAUDE.md` / `RULES.md` 只作用于该目录，不覆盖本文件其它约定。该目录不进版本库，新克隆的项目需按 `.gitignore` 注释里的命令恢复。

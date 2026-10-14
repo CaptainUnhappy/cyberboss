@@ -13,6 +13,25 @@ firmware/
 .codex-runtime/
 analysis/
 
+# Vendored RE workbench (2026-10-10, ~300 MB clone with its own .git):
+# tools/Seep-Reverse-Lab. Reinstall with:
+#   gh repo clone angusdevgo/Seep-Reverse-Lab tools/Seep-Reverse-Lab -- --depth 1
+#   then  cd tools/Seep-Reverse-Lab/setup && powershell -File .\install.ps1 -NonInteractive
+tools/Seep-Reverse-Lab/
+
+# Vendored security skill router (2026-10-13, ~8 MB / 599 files, ships its own .git):
+# .agents/skills/reverse-skill - zhaoxuya520/reverse-skill (MIT; CTF-Sandbox-Orchestrator is GPLv3).
+# Update with:
+#   git -C .agents/skills/reverse-skill pull --ff-only
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .agents/skills/reverse-skill/skills/scripts/refresh-tool-index.ps1
+.agents/skills/reverse-skill/
+
+# Vendored diagram skill (2026-10-14, ~16 MB / 157 files - 12 MB of that is rendered
+# example HTML): .agents/skills/archify - tt-a1i/archify v3.1.0 (MIT).
+# Reinstall / update with the official project-scoped installer:
+#   npx -y skills add tt-a1i/archify --skill archify --agent codex --copy --yes
+.agents/skills/archify/
+
 # Local user data and transient backups
 user/
 .env.codex-backup-*
@@ -44,3 +63,12 @@ tmp/
 downloads/
 .research/
 quark-*.png
+
+# Vendored WeChat hook bridge (2026-10-13, ~38 MB / 1352 files, ships its own .git).
+# tools/jqr is a PRIVATE repo: the anonymous GitHub API answers 404, but `git clone`
+# works with this machine's stored credentials. Reinstall with:
+#   git clone https://github.com/ssq123123/jqr.git tools/jqr
+# The part that matters for our write path is tools/jqr/wx_hook_bridge - a native C DLL
+# injected into WeChat plus a Python file-queue bridge (docs/quick-start.md,
+# examples/send_text.ps1).
+tools/jqr/

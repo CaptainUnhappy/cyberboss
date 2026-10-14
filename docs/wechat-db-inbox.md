@@ -92,6 +92,42 @@ Startup lines to look for:
 ledger). An outgoing row the ledger does **not** know is the operator typing in
 the same account: it is delivered as `self_manual` and answered.
 
+### One serving reader per cache directory
+
+The decrypted snapshots are a **single-writer** resource: on Windows a file that
+another process holds open cannot be replaced, so two serving readers on one cache
+directory both fail every `os.replace` with `WinError 5` and then **both keep
+serving the copy already on disk**. Because a reader only re-decrypts on demand,
+nothing notices: measured 2026-10-13, the snapshots froze at 00:48 while WeChat
+kept writing to the source, `delivered` stayed flat, and no message was answered.
+The `.part -> .db` rename is what fails - the cache directory itself is writable
+(the `.part` file was written successfully).
+
+The worker only knows the child it spawned; a reader that outlives its worker
+generation (or a kill that did not take) is invisible to it. So a `--serve` reader
+registers itself in `<cache_dir>/.reader-lock.json` and, at startup, decides what
+to do about the previous holder (`scripts/wechat_reader_lock.py`):
+
+| previous holder | what the newcomer does |
+| --- | --- |
+| no record / unreadable / pid gone / pid now belongs to another program | takes the record over, kills nothing |
+| a live python whose parent is **this reader's own parent** (an earlier generation of the same worker), or whose parent is already gone | terminates it, then takes the record |
+| a live reader with a **different live parent** (a probe, another checkout) | leaves it alone, logs `another live reader owns this cache dir` and shares the cache |
+| reap disabled (`CYBERBOSS_WECHAT_DB_READER_REAP=0`) | takes the record over, kills nothing |
+
+One-shot `--chat` runs (probes, timing scripts) never register and never kill.
+
+What to look at when the channel goes quiet:
+
+```sh
+# 1. was the reader restarted, and who ended it? (worker lifecycle lines, stdout)
+findstr /C:"wechat-db reader started" /C:"wechat-db reader exited" /C:"kill did not take" %USERPROFILE%\.cyberboss\cyberboss.service.*.out.log
+# 2. who owns the cache right now?
+type %USERPROFILE%\.cyberboss\wechat-db-cache\cyberboss-wechat-db\.reader-lock.json
+# 3. freshness: the snapshots must be minutes old, not hours (compare with the source)
+dir /tc %USERPROFILE%\.cyberboss\wechat-db-cache\cyberboss-wechat-db\*.db
+```
+
 ## Image probes
 
 | script | what it answers |
@@ -254,6 +290,60 @@ get the original?" has to be answerable from the log alone.
 | `CYBERBOSS_WECHAT_DB_IMAGE_XOR_KEY` | pin the XOR byte (`CYBERBOSS_WECHAT_CLI_IMAGE_XOR_KEY` is also honoured) |
 | `CYBERBOSS_WECHAT_DB_IMAGE_WAIT_MS` | how long one snapshot waits for an original that has not landed (default 8000) |
 | `CYBERBOSS_WECHAT_DB_FFMPEG` | ffmpeg path; default is whatever `ffmpeg` resolves to on `PATH` |
+| `CYBERBOSS_WECHAT_DB_EXPAND_FETCH` | click expandable messages (a video with no body, a merged-forward card missing pictures) once **before** delivery, then re-read. On by default; `false` switches it off. Needs `CYBERBOSS_ENABLE_WECHAT_CUA=true` |
+| `CYBERBOSS_WECHAT_DB_EXPAND_FETCH_WAIT_MS` | how long one expand attempt waits for the client to write the bytes before re-reading (default 5000); one attempt per chat per 60s cooldown |
+
+## Videos
+
+A received video has two lives, and the reader tells them apart.
+
+The **cover** is written the moment the message lands:
+`<account>/msg/video/<YYYY-MM>/<32hex>_thumb.jpg`. The **body** is downloaded by WeChat
+when the video is PLAYED - not on arrival, and not by us: fetching it from the CDN by
+hand answers `HTTP 400` for every parameter shape (measured 2026-10-04, same dead end as
+images). So `resolve_video()` looks for the body first and falls back to the cover, and
+the message says which one it is holding:
+| what was found | attachment | text |
+| --- | --- | --- |
+| `<cover-stem>.mp4` (or its `_raw` variant) in the same month folder | `kind: "video"`, the file itself | `[视频]（35s / 8.6MB 的视频本体，来自 …）` |
+| only `<32hex>_thumb.jpg` | `kind: "image"`, the cover | `[视频]（这是封面 224x398；… 视频本体没有下载到本地 …）` |
+| neither | none | `[视频]（本地文件未取到：<why>）` |
+
+Three fields carry the same answer on the message: `videoQuality`
+(`original` / `cover` / `missing`), `videoSource` (which file won) and `videoFile`.
+
+**The name of the body comes from the row's own `packed_info_data`.** Measured 2026-10-10 by
+clicking a real received video on this machine: the row declared `md5=68df0471…`,
+`newmd5=488a9ead…` and a UUID `60e045b8-…` inside its CDN locator, while its
+`packed_info_data` blob carried the ASCII stem `2255534b2079e0716a550bf59da0ccd5` - and that
+is exactly the file WeChat wrote when the video was played
+(`2255534b….mp4`, 1,304,047 B = the row's `<length>`, plus a same-stem `.jpg` still frame).
+The cover uses the same stem (`52bdfe95…` for the 10-04 video, whose `.mp4` and `_thumb.jpg`
+sit side by side), so a cover-stem search is kept as a fallback, and `<md5>.mp4` is tried
+first because it is cheap. The blob is hex-encoded protobuf: decode it to ASCII before
+looking for the stem, because hex-encoding turns one ASCII character into two hex digits.
+
+Two rules are deliberate:
+
+* **the name is evidence, the size is the check.** The row's own `<length>` has to agree
+  within 64 bytes, or the file is not handed over; `*.part` / `*.tmp` downloads are refused
+  for the same reason. A row with neither `md5` nor a cover gets nothing.
+* **the cover lookup is unchanged in shape, stricter in effect.** Which file is "this row's
+  cover" is answered by same month + closest mtime + the row's own `cdnthumblength` /
+  `cdnthumbwidth` / `cdnthumbheight`, within 30 minutes of the message and claimed by only
+  ONE video row per snapshot. Real case that forced it: two videos six hours apart declared
+  identical cover numbers while only one cover existed, and both used to be handed it -
+  i.e. one showed the other's cover. Now the second row reports no cover instead of a
+  borrowed one; two equally close candidates mean no cover at all.
+
+If the body is missing, the shortest path to it is not a re-read: the client only
+fetches on play. Ask the sender to re-send it as a **file** - file messages keep their
+own name under `msg/file/<YYYY-MM>/` and resolve on the spot.
+
+What the model actually receives for `videoQuality=original` is the video FILE, as a
+local path: `buildDshContentBlocks()` inlines only supported images, so an mp4 reaches the
+turn as the text line `[attachment] <path>` rather than as a video block. The reader's job
+stops at handing over the bytes; reading them is the model's problem.
 
 ### Test hooks
 
@@ -264,8 +354,9 @@ Both are for probes only; neither is set in production.
 | `--force-thumbnail-md5 <md5>` / `CYBERBOSS_WECHAT_DB_FORCE_THUMBNAIL_MD5` | report that one picture as a preview even though its original is on disk. The genuine state cannot be produced from this machine (only the peer's device can), so the upgrade path would otherwise never be exercised end to end. The reader says `FORCED thumbnail mode for …` on stderr when it is set |
 | `python scripts/wechat-db-inbox-read.py --serve` + `{"cmd":"stats"}` | what the reader did with every picture it touched: `resolved`, `thumbnailOnly`, `blankFrames`, `missing`, `keyFailures`, `waitedMs`, and the last decision |
 
-Voice, video and file attachments are **not** resolved yet: they arrive as their
-placeholders (`[语音]`, `[视频]`, `[文件]`).
+Voice attachments are **not** resolved yet: a voice message still arrives as `[语音]`.
+Video (cover, or the body once the client has played it) and file messages are resolved -
+see "Videos" above.
 
 ## Failure modes
 
@@ -276,6 +367,9 @@ placeholders (`[语音]`, `[视频]`, `[文件]`).
 | `does not open any account on this machine` | the key belongs to the *other* WeChat account on this machine | set `CYBERBOSS_WECHAT_DB_WXID`, or use the right key |
 | `reader exited (code=1 ...)` | Python missing a module (`pycryptodome`, `zstandard`) or a crash | polls fail loudly, the worker restarts after a 5s cooldown |
 | `reader did not answer within 20000ms` | a stuck decrypt | the child is killed so the next poll starts clean |
+| `reader exited pid=… (request timeout)` / `kill did not take: pid=…` | the reader was replaced, or refused to go | the kill that will not take is the way an orphan is born; watch for it, the next reader also reaps it |
+| `another live reader owns this cache dir` | two serving readers on one cache directory | the newcomer shares instead of killing; give each bot its own `CYBERBOSS_WECHAT_DB_CACHE_DIR` |
+| snapshots stop changing (`.db` mtime hours old) while `stats` keeps ticking | every re-decrypt is losing to a file another reader holds | check `.reader-lock.json`; a leftover reader is reaped by the next spawn, or kill it by hand |
 | quiet chat, `stats` still ticking | genuinely nothing new | `delivered`/`suppressed` stay flat, `lastPollMs` moves |
 
 ## Tests
