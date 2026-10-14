@@ -10,6 +10,7 @@ const { loadSyncBuffer, saveSyncBuffer } = require("./sync-buffer-store");
 const { loadWeixinConfig, saveWeixinConfig, DEFAULT_MIN_WEIXIN_CHUNK } = require("./config-store");
 const { sendWeFlowUiaImage, sendWeFlowUiaText } = require("../../../integrations/weflow-outbound");
 const { sendWeChatCuaText } = require("../../../integrations/wechat-cua/outbound");
+const { sendWeChatBridgeText } = require("../../../integrations/wechat-bridge/outbound");
 
 const LONG_POLL_TIMEOUT_MS = 35_000;
 const MAX_WEIXIN_CHUNK = 4000;
@@ -83,6 +84,16 @@ function createWeixinChannelAdapter(config, { weflowMessageLedger = null } = {})
     if (!content.trim()) {
       return undefined;
     }
+    // Backend selection: CYBERBOSS_WECHAT_SEND_BACKEND=bridge makes the injected bridge the
+    // driver for every DESKTOP send (no composer, no window activation). The choice is about
+    // *how* we talk to the local client, not *what* is being sent, so the desktop providers
+    // ("wechat-cua" / "wechat-db") are re-routed as well - several callers pass them explicitly
+    // (inbound acks from the db inbox, the check-in poller) and would otherwise keep driving the
+    // UI. Any other provider is left exactly as the caller requested.
+    const requestedBackend = String(process.env.CYBERBOSS_WECHAT_SEND_BACKEND || "").trim().toLowerCase();
+    const bridgeBackend = requestedBackend === "bridge";
+    const desktopProvider = provider === "wechat-cua" || provider === "wechat-db" || provider === "";
+    const effectiveProvider = bridgeBackend && desktopProvider ? "wechat-bridge" : provider;
     const sendChunks = buildWeixinDeliveryChunks({
       text: content,
       preserveBlock,
@@ -95,7 +106,7 @@ function createWeixinChannelAdapter(config, { weflowMessageLedger = null } = {})
       const chunkIdempotencyKey = idempotencyKey
         ? (sendChunks.length === 1 ? idempotencyKey : `${idempotencyKey}:chunk:${index + 1}`)
         : "";
-      if (provider === "wechat-cua" || provider === "wechat-db") {
+      if (effectiveProvider === "wechat-cua" || effectiveProvider === "wechat-db") {
         // RDP-free path: Cua drives this session's WeChat client directly. It
         // returns the same vocabulary as the bridge (dispatched / verified /
         // localId), so the ledger and the stream layer below do not need to know
@@ -121,7 +132,52 @@ function createWeixinChannelAdapter(config, { weflowMessageLedger = null } = {})
           idempotencyKey: chunkIdempotencyKey,
           messageLedger: weflowMessageLedger,
         });
-      } else if (provider === "weflow-uia") {
+      } else if (effectiveProvider === "wechat-bridge") {
+        // In-process send through the injected bridge (tools/jqr/wx_hook_bridge): the message
+        // leaves the client without a composer, keyboard or window activation, so it works while
+        // the client is minimised and never touches the foreground. Same result vocabulary and
+        // the same ledger echo as the Cua branch above.
+        //
+        // Two fallbacks, deliberately different:
+        //  - BRIDGE_BAD_RECIPIENT (a display label, not a wxid): ALWAYS hand the message to Cua,
+        //    which navigates by the visible conversation name. The bridge addresses sessions by
+        //    the key the client stores, so a label can resolve to a different conversation -
+        //    measured 2026-10-13, a label-addressed send landed in a chat the phone showed as a
+        //    different contact entirely ("微信用户"). Never let that happen.
+        //  - BRIDGE_UNAVAILABLE (worker not injected / dead): throws unless the operator opted in
+        //    with CYBERBOSS_WECHAT_BRIDGE_FALLBACK_CUA=1, because a silent Cua fallback would
+        //    quietly reintroduce window handling.
+        try {
+          lastResult = await sendWeChatBridgeText(config, {
+            text: deliveryChunk,
+            talker: weflowTalker || weflowContact || userId,
+            contact: weflowContact,
+            chatLabel: weflowExactContact ? weflowContact : "",
+            messageKind,
+            idempotencyKey: chunkIdempotencyKey,
+            messageLedger: weflowMessageLedger,
+          });
+        } catch (error) {
+          const fallbackAllowed = String(process.env.CYBERBOSS_WECHAT_BRIDGE_FALLBACK_CUA || "") === "1";
+          const labelAddressed = error?.code === "BRIDGE_BAD_RECIPIENT";
+          if (!labelAddressed && !(fallbackAllowed && error?.code === "BRIDGE_UNAVAILABLE")) {
+            throw error;
+          }
+          console.log(
+            `[cyberboss] bridge skipped (${error?.code || "error"}) -> cua driver`
+              + ` recipient=${JSON.stringify(String(weflowTalker || weflowContact || userId || ""))}`
+          );
+          lastResult = await sendWeChatCuaText(config, {
+            text: deliveryChunk,
+            talker: weflowTalker || weflowContact || userId,
+            contact: weflowContact,
+            chatLabel: weflowExactContact ? weflowContact : "",
+            messageKind,
+            idempotencyKey: chunkIdempotencyKey,
+            messageLedger: weflowMessageLedger,
+          });
+        }
+      } else if (effectiveProvider === "weflow-uia") {
         lastResult = await sendWeFlowUiaText(config, {
           text: deliveryChunk,
           timeoutMs: messageKind === "inbound_ack" ? 5_000 : 0,
