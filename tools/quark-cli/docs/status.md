@@ -3,7 +3,7 @@
 开工前读这页。**这是唯一会天天变的地方**：规则在 AGENTS.md，事实在 spec.md。
 更新约定：改完东西就改这页，并在 history.md 顶部加一行。
 
-**一句话**：分享链接「读取 → 逐层进入 → 勾选 → 保存 → 转存核验」已跑通（CDP 通道）；本地下载仍卡在「按下动作栏下载按钮」这一步，需要人工点一下，之后 `picker` / `verify` 接手。**环境前提变了**：RDP 隔离会话栈于 2026-10-01 退场，原来的 session 4 假设待重验。
+**一句话**：分享链接「读取 → 逐层进入 → 勾选 → 保存 → 转存核验」已跑通（CDP 通道）；本地下载仍卡在「按下动作栏下载按钮」这一步，需要人工点一下，之后 `picker` / `verify` 接手。**环境已重验（2026-10-19 22:45）**：客户端可在当前 agent 会话（Windows Session 8）带 `--remote-debugging-port=9222` 启动，`list-targets` 返回 6 个 page target；不再依赖 RDP 隔离栈。
 
 ## 已完成
 
@@ -14,13 +14,13 @@
 - 2026-10-01：机器绑定清零 —— 客户端 / 解释器路径改为 `CYBERBOSS_QUARK_EXE` / `CYBERBOSS_PYTHON`，启动器从自身位置推导。
 - 2026-10-01：RDP 隔离会话栈退场（repo-wide，commit 4567902）→ quark-cli 的 session 4 运行前提失效；2026-10-19 复核账号与任务均已禁用。
 - 2026-10-19：建立文档规范（AGENTS.md + docs/ + test/ 归位，一次性脚本移入 test/）。
+- 2026-10-19：重验运行环境 —— 在 agent 会话（Windows Session 8）启动客户端 + CDP 9222；`status` 识别窗口，`list-targets` 返回 6 个页面（首页 / 分享链接 / 收银台 / PDF 预览等）。
 
 ## 下一步
 
-1. **先重验运行环境**：隔离会话栈退场后，客户端从哪个会话启动、CDP 9222 是否仍可用。最小验证：`quarkctl.py status` + `node cdp-ops.js list-targets`；结论回填本页与 `docs/spec.md`。
-2. **动作栏那一下**（唯一硬缺口）：① 新环境下注入真实指针（原 RDP 通道已不可用，需另找路径）；② 客户端有其它开无障碍的方式后走 UIA `Invoke`（`--force-renderer-accessibility` 本机已证明会弹「发生个人资料错误」，暂不可用）；③ 绕开客户端走网页版 / 后端 API（需要账号 cookie，成本最高）。
-3. 客户端升级后重标 UI 常量：行高、工具栏按钮坐标、保存对话框标题（改完同步 `docs/spec.md`）。
-4. `test/lab` 里的探针按需提升为运行本体 —— 先确认真的会反复用，再动手。
+1. **动作栏那一下**（唯一硬缺口）：① 在 agent 会话（Session 8）里注入真实指针，试 `click` / `clickwin`（窗口先挪回屏幕）；② 客户端有其它开无障碍的方式后走 UIA `Invoke`（`--force-renderer-accessibility` 本机已证明会弹「发生个人资料错误」，暂不可用）；③ 绕开客户端走网页版 / 后端 API（需要账号 cookie，成本最高）。
+2. 客户端升级后重标 UI 常量：行高、工具栏按钮坐标、保存对话框标题（改完同步 `docs/spec.md`）。
+3. `test/lab` 里的探针按需提升为运行本体 —— 先确认真的会反复用，再动手。
 
 ## 工具清单
 
@@ -28,7 +28,7 @@
 |---|---|---|---|---|
 | Python | 3.11.13 | `D:\Tools\miniconda3\python.exe` | 跑 `quarkctl.py` | 可用（`CYBERBOSS_PYTHON` 可覆盖） |
 | Node.js | v24.14.1 | `C:\Program Files\nodejs\node.exe` | 跑 `cdp-*.js` | 可用（需 ≥ 22：内置 fetch / WebSocket） |
-| 夸克网盘客户端 | 6.6.7.727 | `D:\Tools\QuarkCloudDrive\quark_cloud_drive.exe` | 被驱动目标 | 2026-09-18 在 session 4；当前会话待重验 |
+| 夸克网盘客户端 | 6.6.7.727 | `D:\Tools\QuarkCloudDrive\quark_cloud_drive.exe` | 被驱动目标 | 2026-10-19 实测：Session 8 可运行 + CDP 可用 |
 | Chromium DevTools | 随客户端 | `127.0.0.1:9222` | CDP 通道 | 客户端带 `--remote-debugging-port=9222` 启动时可用 |
 
 ## 环境 / 版本台账
@@ -39,7 +39,7 @@
 - 仓库根：`D:\Projects\cyberboss`；工具目录：`tools\quark-cli`。
 - 客户端 exe：`6.6.7.727`，14,082,608 字节，2026-04-30；SHA-256 `f0f1e1e6eb2fe0f5238b65795b90fa586ce3aefa4c5d611952472f50b54cb9cd`。**升级客户端后重记**（hash 变 = UI 常量可能要重标）。
 - 配置（环境变量）：`CYBERBOSS_QUARK_EXE`（客户端路径）、`CYBERBOSS_PYTHON`（解释器）、`CDP_HOST` / `CDP_PORT`（CDP 端点，默认 `127.0.0.1:9222`）。
-- 运行会话（历史）：2026-09-18 客户端跑在 RDPWrap 隔离会话（session 4，用户 `cwinprobe`），部署契约见 [rdpwrap 笔记](../../../.agents/notes/implemented/process/2026-09-18-rdpwrap-isolated-session-deployment.md)；该栈已于 2026-10-01 退场（[退场笔记](../../../.agents/notes/implemented/process/2026-10-01-retire-rdp-isolated-session-stack.md)）。**2026-10-19 复核**：`cwinprobe` Disabled、`cwin*` 任务全部 Disabled、`ServiceDll`=`C:\WINDOWS\System32\termsrv.dll`、客户端未运行、9222 未监听 —— 当前会话归属待重验。
+- 运行会话（2026-10-19 22:45 重验）：客户端可在 **agent 所在会话（Windows Session 8，Console）** 启动；带 `--remote-debugging-port=9222` 后 CDP 可用，`status` 识别 `client_pid` / `main_hwnd`。历史：2026-09-18 跑在 RDPWrap 隔离会话（session 4，用户 `cwinprobe`），该栈 2026-10-01 退场（[退场笔记](../../../.agents/notes/implemented/process/2026-10-01-retire-rdp-isolated-session-stack.md)）；2026-10-19 复核 `cwinprobe` 已禁用、`cwin*` 任务全部 Disabled、`ServiceDll` 已还原。
 - 用户数据：`%LOCALAPPDATA%\QuarkCloudDrive\User Data`；默认下载目录：`%USERPROFILE%\Downloads`。
 - 本机 OS：Windows `10.0.26200.9457`（2026-10-19 记录）。
 
@@ -51,4 +51,6 @@
 - 只有在「选中文件后」动作栏才出现「下载」；没选中时找不到它是正常 UI 状态。
 - 客户端升级后行坐标 / 按钮位置漂移：是实测常量过期，不是工具逻辑坏了。
 - `--force-renderer-accessibility` 启动会弹「发生个人资料错误」且页面空白：本机客户端限制，不是工具 bug。
-- `README.md` 里「客户端只在 session 4」是 2026-09-18 的事实，现已过期；以本页与 `docs/spec.md` 的 2026-10-19 复核为准。
+- `README.md` 里「客户端只在 session 4」是 2026-09-18 的事实；2026-10-19 重验为 agent 会话（Session 8），以本页与 `docs/spec.md` 为准。
+- 客户端窗口可能恢复到屏幕外坐标（实测 `(-25600,-25600)`）：`status` 仍报 `visible=True`，但点击会落空；先 `cmd\quarkctl.cmd move --hwnd <hwnd> --x 100 --y 100` 挪回，或手动拖回。
+- 从 agent 进程直接 spawn 的客户端会随该次调用结束被回收；要持久运行，用 WMI `Win32_Process.Create` 启动（2026-10-19 重验用的方法）。

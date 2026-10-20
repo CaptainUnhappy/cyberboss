@@ -69,6 +69,8 @@ D:\Projects\cyberboss\tools\quark-cli\cmd\quarkctl.cmd verify
 >
 > **2026-10-19 复核（重要）**：RDP 隔离会话栈已于 2026-10-01 退场（[退场笔记](../../.agents/notes/implemented/process/2026-10-01-retire-rdp-isolated-session-stack.md)）。本机实测：`cwinprobe` 账号已禁用（最后登录 2026-09-30）、`cwin*` 计划任务全部 Disabled、TermService `ServiceDll` 已还原为 `termsrv.dll`、客户端进程未运行、9222 未监听。所以上一段是 2026-09-18 的事实，**当前客户端从哪个会话运行、CDP 是否仍可用，待重验** —— 换环境后先跑 `quarkctl.py status` 与 `node cdp-ops.js list-targets`。
 >
+> **2026-10-19 22:45 重验（已回填）**：从当前 agent 会话（Windows Session 8）带 `--remote-debugging-port=9222` 启动成功，`status` 与 `list-targets` 均正常（6 个 page target，含首页 / 分享链接 / 收银台 / PDF 预览）；窗口首次恢复在屏幕外 `(-25600,-25600)`，输入前先挪回屏幕。
+>
 > 客户端窗口的识别**按标题**（`夸克`/`网盘`/`分享链接`/`传输`/`备份`…），因为它的窗口类 `Chrome_WidgetWin_1` 与 Chrome/Edge/Electron 共用——只按类名匹配会抓错窗口（实测在 session 1 抓到过 Chrome）。
 
 直接从仓库跑（等价，不经过 .cmd）：

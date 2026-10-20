@@ -22,14 +22,14 @@ Status: implemented
 4. **删除空 / 无主目录**：模板的 `tools/archive/`、`test/screenshots/`、`test/samples/`、`output/` 本工具都没有消费者，一律不建；`test/lab` 与 `test/scripts` 保留（各自有真实内容）。`__pycache__/` 按"临时垃圾见到就删"清掉。
 5. **扩展根目录只保留 `cmd/`**（已有）：它是固定入口启动器，属于运行本体，放不进 `docs/` 或 `test/`；登记进 `AGENTS.md` 的树。
 6. **README 保留**：它记录实验过程、分层边界与端到端成功基线，是判断依据而非操作入口；顶部加文档入口，重复的命令表加指针到 `docs/operations.md`，并把"客户端只在 session 4"标注为 2026-09-18 事实 + 2026-10-19 复核结果。删除它会断掉两篇既有笔记的引用（[quark CLI 设计笔记](../feature/2026-09-18-quark-client-cli-driver.md)、[微信文件发送笔记](../feature/2026-09-30-weixin-file-send-clipboard.md)），且其内容尚未全部迁走。
-7. **会话前提重验**：写文档时实测 `cwinprobe` 已禁用、`cwin*` 任务全部 Disabled、`TermService\ServiceDll` 已还原为 `termsrv.dll`、客户端未运行、9222 未监听 —— 在 `spec.md` / `status.md` / `AGENTS.md` 里把它标成"待重验"，不继续把 session 4 当当前事实。
+7. **会话前提重验**：写文档时实测 `cwinprobe` 已禁用、`cwin*` 任务全部 Disabled、`TermService\ServiceDll` 已还原为 `termsrv.dll`、客户端未运行、9222 未监听 —— 先在 `spec.md` / `status.md` / `AGENTS.md` 里标成"待重验"；当天 22:45 回填：从 agent 会话（Session 8）启动客户端 + CDP 可用（6 个 page target），窗口恢复在屏幕外。
 
 ## Verification
 
 - `git status`：22 个 `R`（rename）+ 新增 `AGENTS.md` 与 `docs/` 四份；没有文件丢失（`git ls-files tools/quark-cli | wc -l` 提交后从 32 变为 37）。
 - 移动后重新检查引用：`cmd/e2e-share-pdf.cmd` 依赖的 `cdp-search-share.js` 仍在根目录；唯一跨文件引用（`cdp-click-text2.js` 注释指向同目录的 `cdp-click-row.js`）随同目录移动，仍然有效。
 - `npm run verify-notes` 三线全绿（本笔记 + 既有笔记的相对链接都能解析）。
-- 文档里的每一条事实都标了来源（代码行 / 日期 / 既有笔记）；无法从环境确认的（客户端当前会话归属、CDP 在新环境是否可用）写成"待重验"，没有猜。
+- 文档里的每一条事实都标了来源（代码行 / 日期 / 既有笔记）；写文档时无法确认的两项（客户端当前会话归属、CDP 是否可用）先写"待重验"，2026-10-19 22:45 复跑 `status` + `list-targets` 后回填为已实测。
 
 ## Alternatives considered
 
@@ -44,5 +44,5 @@ Status: implemented
 - **收益**：新 agent 有 60 行入口 + 四份分层文档；22 个一次性脚本移出根目录，运行本体一眼可辨；过期前提（session 4）被显式标成待重验；根目录条目数 29 → 8（含 `AGENTS.md`），移动部分保留 git 历史。
 - **代价**：文档成了两层 —— `docs/` 是 agent 契约，`README.md` 是完整实验记录；同一事实只改一处会漂。缓解：README 顶部与"子命令"节已指向 `docs/`，且 `docs/spec.md` 的每条事实带日期 + 证据。若未来 README 只剩指针，就可以删掉它。
 - **代价**：`cmd/` 是模板树外的既有目录；树里已登记用途，但"根目录只放运行本体 + AGENTS.md + README"仍被 `cmd/` 打破一次 —— 可接受，启动器是运行本体的一部分。
-- **未覆盖**：没有实际跑一遍 `cmd\quarkctl.cmd status` 或 CDP 命令（客户端当前未运行，环境待重验）；文档里的命令与常量来自代码与 README，未经本轮实测。
+- **未覆盖**：`status` / `list-targets` 已实测通过；UI 常量、输入注入与动作栏按钮未重测（客户端窗口在屏幕外，本轮没做 GUI 操作）；文档里的常量仍来自代码与 README。
 - **遗留**：`test/lab` / `test/scripts` 的探针没有"怎么复跑"的说明，等真要用第二次再补（空规则不算数）。

@@ -2,6 +2,7 @@
 
 一行一次会话，新的在最上面。**只读前 10 行**，更早的按需往下翻，不要整份读进来。
 
+- 2026-10-19 · 重验运行环境：客户端在 agent 会话（Windows Session 8）启动 + CDP 9222 可用，`list-targets` 返回 6 个页面（首页 / 分享链接 / 收银台 / PDF 预览）。
 - 2026-10-19 · 建立文档规范：AGENTS.md + docs/（spec / operations / status / history）+ test/scripts & test/lab 归位；22 个一次性脚本移出根目录，删空目录；README 保留为完整实验记录。
 - 2026-10-01 · 机器绑定清零：客户端 / 解释器路径改环境变量（`CYBERBOSS_QUARK_EXE` / `CYBERBOSS_PYTHON`），启动器从自身位置推导（commit 8e25da3）。
 - 2026-10-01 · RDP 隔离会话栈退场（repo-wide，commit 4567902）；quark-cli 的 session 4 运行前提失效，2026-10-19 复核账号 / 任务均已禁用。

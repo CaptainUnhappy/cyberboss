@@ -29,7 +29,8 @@
 **运行会话（状态变化，按日期读）**
 
 - **2026-09-18（当时事实）**：客户端跑在 RDPWrap 隔离会话 session 4（用户 `cwinprobe`）；从 session 1 跑 `status` 会报 `client_pid=None`（两个会话的窗口互不可见）。
-- **2026-10-19（复核）**：RDP 隔离栈已退场 —— `cwinprobe` 账号 Disabled（最后登录 2026-09-30）、`cwin*` 计划任务全部 Disabled、TermService 的 `ServiceDll` 已还原为 `C:\WINDOWS\System32\termsrv.dll`、客户端进程未运行、CDP 9222 未监听。→ **quark-cli 当前应从哪个会话驱动、CDP 是否仍可用，待重验**；退场记录见 [2026-10-01-retire-rdp-isolated-session-stack](../../../.agents/notes/implemented/process/2026-10-01-retire-rdp-isolated-session-stack.md)。
+- **2026-10-19（复核）**：RDP 隔离栈已退场 —— `cwinprobe` 账号 Disabled（最后登录 2026-09-30）、`cwin*` 计划任务全部 Disabled、TermService 的 `ServiceDll` 已还原为 `C:\WINDOWS\System32\termsrv.dll`、客户端进程未运行、CDP 9222 未监听。→ 退场记录见 [2026-10-01-retire-rdp-isolated-session-stack](../../../.agents/notes/implemented/process/2026-10-01-retire-rdp-isolated-session-stack.md)。
+- **2026-10-19 22:45（重验）**：从 agent 会话（Windows Session 8，Console）启动客户端 + `--remote-debugging-port=9222` 后，`status` 识别 `client_pid` / `main_hwnd`；`cdp-ops.js list-targets` 返回 6 个 page target（`index.html?name=main`、`share-link-window.html?name=shareLinkWindow`、收银台、PDF 预览等）。→ **CDP 在非隔离会话里可用；当前运行会话 = Session 8**。窗口首次恢复在屏幕外 `(-25600,-25600)`，输入前先挪回。
 
 ### 窗口与输入（2026-09-18 实测）
 
@@ -49,7 +50,7 @@
 | 事实 | 值 | 证据 |
 |---|---|---|
 | 调试端口 | `9222`（启动参数 `--remote-debugging-port=9222`；`CDP_HOST` / `CDP_PORT` 可覆盖） | cdp-ops.js / cdp-drive.js 的 `HOST` / `PORT` |
-| 页面 target | 主窗 `index.html`、分享窗 `share-link-window` | cdp-ops.js `MAIN` / `SHARE` |
+| 页面 target | 主窗 `index.html?name=main#/list/all`、分享窗 `share-link-window.html?name=shareLinkWindow`（代码用 `index.html` / `share-link-window` 做子串匹配）；另有收银台、PDF 预览等 | 2026-10-19 `list-targets` 实测；cdp-ops.js `MAIN` / `SHARE` |
 | 点击实现 | `Input.dispatchMouseEvent`（真实输入事件）；`element.click()` 对 Quark 的 React 按钮无效（保存按钮实测无反应） | cdp-ops.js 头注释；2026-09-18 实测 |
 | 带 URL 启动 | `quark_cloud_drive.exe --remote-debugging-port=9222 <share-url>` 直接打开「分享链接」对话框 | 2026-09-18 实测 |
 | 分享页搜索 | 可用，但**必须先置顶**；结果行显示完整路径（`文件夹名 / 文件名`） | 2026-09-18 实测 |
@@ -66,4 +67,4 @@
 2. **从 session 1 向 session 4 注入真实指针**（经 RDP 通道）：未验证，且该通道随隔离栈退场已不可用 —— 要在新环境自动化「下载」按钮，得另找注入路径。
 3. **客户端改版后的 UI 常量重标**：行高 / 按钮坐标 / 对话框标题没有自动探测，只能实测后更新本文件。
 4. **账号状态波动**：2026-09-18 某次实测出现「账号涉嫌违规已被封禁」提示，同一账号晚些时候人工操作成功 —— 服务端权益 / 风控不在工具可控范围，遇到时先人工验证。
-5. **运行会话与 CDP 可用性**：隔离会话栈退场后，客户端从哪个会话运行、CDP 9222 在正常会话里是否仍能打开，均未重验（2026-10-19 客户端未运行）。
+5. **客户端从 agent 会话持久启动**：直接 `spawn` 的进程会随调用结束被回收；2026-10-19 用 WMI `Win32_Process.Create` 启动后跨调用存活。换启动方式（计划任务 / 手动双击）需重验，但不影响工具本身。

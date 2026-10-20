@@ -21,7 +21,7 @@
 
 - 驱动**夸克网盘桌面客户端**的 CLI：客户端没有 CLI / 本地 HTTP API / 可用的 URL 协议，只能驱动窗口；本工具分两层——`quarkctl.py`（Win32 原生层）与 `cdp-ops.js`（Chromium 网页层，CDP），每步打印机器可读状态行。
 - 运行本体：`quarkctl.py`（Python 3.11，纯 ctypes，零第三方依赖）、`cdp-ops.js` 及辅助脚本（Node ≥ 22，零依赖）；启动器在 `cmd/`。
-- 不可替代、不能覆盖：`CYBERBOSS_QUARK_EXE` / `CYBERBOSS_PYTHON` 是每台机器的配置（不写死本机路径）；客户端原来只跑在隔离会话（session 4，2026-09-18 事实）；该隔离栈 2026-10-01 已退场，当前运行会话与 CDP 可用性待重验（见 §3 第 5 条）。
+- 不可替代、不能覆盖：`CYBERBOSS_QUARK_EXE` / `CYBERBOSS_PYTHON` 是每台机器的配置（不写死本机路径）；客户端 2026-09-18 曾只跑在隔离会话（session 4）；该隔离栈 2026-10-01 退场，2026-10-19 重验：可在 agent 会话（Windows Session 8）启动 + CDP 可用，用前先 `status` / `list-targets` 确认。
 
 ## 2. 目录约定（硬规则）
 
@@ -49,7 +49,7 @@ quark-cli/
 2. **输入前置顶**：任何会输入的动作（搜索 / 勾选 / 快捷键）前，先 `quarkctl.py focus` + `cdp-ops.js bring-front`；否则微信等抢前台，`hasFocus=false`，输入被吞。
 3. **分层边界**：分享窗读取 / 勾选 / 保存与主窗导航 / 列表 / 刷新由 CDP `Input.dispatchMouseEvent` 驱动；**主窗顶部动作栏（下载 / 分享 / 复制…）目前只认真人指针**——合成输入（OS 鼠标、窗口消息、悬停、快捷键、剪贴板、CDP 文字点击）没有成功记录，那一下让人点，之后 `picker` / `verify` 接手。
 4. **成功判据**：保存成功 = `转存的内容` 刷新后出现条目（分享窗不一定关闭）；下载成功 = `download.db` 出现任务行 + 下载目录落地文件。
-5. **会话约束**：客户端原来在 session 4（2026-09-18 事实）；2026-10-01 RDP 隔离栈退场、2026-10-19 复核 `cwinprobe` 已禁用 —— **当前从哪个会话驱动、CDP 是否可用，用前先重验**。禁止 spawn `tasklist` / `schtasks` 等控制台子进程（会弹终端），进程外用 `taskkill`、进程内用窗口枚举。
+5. **会话约束**：隔离栈已退场；2026-10-19 重验客户端在 agent 会话（Windows Session 8）可驱动、CDP 9222 可用。输入前仍需 `focus` + `bring-front`（窗口可能在屏幕外）；禁止 spawn `tasklist` / `schtasks` 等控制台子进程（会弹终端），进程外用 `taskkill`、进程内用窗口枚举。
 6. **失败要归因**：新增 / 修改子命令必须打印状态行（命中哪个窗口 / 是否弹出 picker / 任务表是否变化），不要静默失败。
 
 ## 4. 交付口径
