@@ -23,7 +23,8 @@
  *   state                                     login + folder + task summary
  *   files [--filter <substr>] [--limit N]      list current folder entries (fid/name/size)
  *   download --fid <fid> | --name <substr>
- *            --save-path <dir> [--source <s>] [--wait <seconds>] [--async]
+ *            [--save-path <dir>] [--source <s>] [--wait <seconds>] [--async]
+ *            (default save dir: <tool>/tmp/downloads; QUARK_DOWNLOAD_DIR overrides)
  *            [--detach-wait] [--wait-timeout <seconds>]
  *   wait --job <jobId|file> [--timeout <seconds>] [--interval-ms N] [--out <file>]
  *                                             wait for Quark's own finish signal (no CDP input)
@@ -55,6 +56,7 @@ const HOST = process.env.CDP_HOST || '127.0.0.1';
 const PORT = Number(process.env.CDP_PORT || 9222);
 const DEFAULT_PAGE = 'index.html';
 const JOB_DIR = process.env.QUARK_JOB_DIR || path.join(__dirname, '..', 'tmp', 'quark-jobs');
+const DEFAULT_SAVE_DIR = process.env.QUARK_DOWNLOAD_DIR || path.join(__dirname, '..', 'tmp', 'downloads');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function ensureJobDir() { fs.mkdirSync(JOB_DIR, { recursive: true }); }
@@ -201,7 +203,8 @@ async function cmdFiles() {
 async function cmdDownload() {
   const fid = arg('fid', '');
   const name = arg('name', '');
-  const savePath = need('save-path');
+  const savePath = String(arg('save-path', DEFAULT_SAVE_DIR));
+  fs.mkdirSync(savePath, { recursive: true });
   const source = String(arg('source', 'agent-cdp-bridge'));
   const waitSec = Number(arg('wait', 60));
   if (!fid && !name) throw new Error('download needs --fid or --name');

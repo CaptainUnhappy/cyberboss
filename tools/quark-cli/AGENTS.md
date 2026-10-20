@@ -21,7 +21,7 @@
 
 - 驱动**夸克网盘桌面客户端**的 CLI：客户端没有 CLI / 本地 HTTP API / 可用的 URL 协议；本工具用 **CDP** 读页面，并直调渲染层内部（Redux store / IPC / React handler）——**不模拟鼠标、不抢焦点**。
 - 运行本体：`src/cdp-bridge.js`（主入口：启动 / 状态 / 下载 / 异步等待 / 通知 / 通用 dispatch+IPC）与 `src/cdp-ops.js` 等页面脚本，Node ≥ 22，零 npm 依赖；启动器在 `cmd/`。
-- **运行时只有 Node**：原生层 `quarkctl.py`（Python + ctypes）已于 2026-10-19 删除；别再引入 Python / ctypes。机器相关配置全走环境变量（`QUARK_CLIENT_EXE` / `QUARK_JOB_DIR` / `CDP_HOST` / `CDP_PORT`）；换机先 `doctor`。
+- **运行时只有 Node**：原生层 `quarkctl.py`（Python + ctypes）已于 2026-10-19 删除；别再引入 Python / ctypes。机器相关配置全走环境变量（`QUARK_CLIENT_EXE` / `QUARK_DOWNLOAD_DIR` / `QUARK_JOB_DIR` / `CDP_HOST` / `CDP_PORT`）；换机先 `doctor`。
 
 ## 2. 目录约定（硬规则）
 
@@ -47,7 +47,7 @@ quark-cli/
 
 1. **控制通路优先级**：① `src/cdp-bridge.js` 直调 store / IPC / React handler（下载已实测无需鼠标、无需焦点）；② CDP 输入事件（`src/cdp-ops.js`）用于确实需要指针的页面操作。原生点击 / 焦点兜底已随 Python 一起删除。
 2. **CDP 输入前置顶**：搜索 / 勾选 / 快捷键前先 `node src/cdp-ops.js bring-front`；`hasFocus=false` 时输入会被吞。
-3. **成功判据**：保存成功 = `转存的内容` 刷新后出现条目；下载成功 = 任务 `status=FINISH` 且文件字节数匹配（见 job 文件）。
+3. **下载落点与判据**：默认落到 `<工具>/tmp/downloads`（不要写到仓库根 / 用户目录；要换显式 `--save-path`）；成功 = 任务 `status=FINISH` 且文件字节数匹配。保存成功 = `转存的内容` 刷新后出现条目。
 4. **长任务走异步**：`download --async` + 后台 `wait`（进程退出即完成 / 提醒），不要让 agent 前台阻塞轮询。
 5. **通知**：Quark 的完成通知默认关，先 `notify-enable`；`wait` 抓通知窗文本，抓不到仍按任务状态收尾。
 6. **失败要归因**：新增 / 修改子命令必须打印状态行；job 文件保留 `state` / `file` / `notification` 证据，不要静默失败。

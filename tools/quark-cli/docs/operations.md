@@ -10,8 +10,8 @@
 | 换机自检 | `node src/cdp-bridge.js doctor` | 页面数 / 登录态 / 通知开关 / 版本 / job 目录 |
 | 看客户端内部状态 | `node src/cdp-bridge.js state` | 登录态 / 当前目录 / 任务计数 |
 | 列当前目录 | `node src/cdp-bridge.js files --filter <关键字>` | 读 Redux state，只读 |
-| 下载（前台等） | `node src/cdp-bridge.js download --name <关键字> --save-path <目录> --wait 60` | 小文件用；大文件走异步 |
-| 下载（异步） | `node src/cdp-bridge.js download --name <关键字> --save-path <目录> --async` | 立即返回 jobId |
+| 下载（前台等） | `node src/cdp-bridge.js download --name <关键字> [--save-path <目录>] --wait 60` | 默认存 `<工具>/tmp/downloads`；小文件用 |
+| 下载（异步） | `node src/cdp-bridge.js download --name <关键字> [--save-path <目录>] --async` | 立即返回 jobId；默认同上 |
 | 等完成 + 提醒 | `node src/cdp-bridge.js wait --job <jobId> --timeout 3600` | 放后台跑；退出码 0/1/2 |
 | 列异步任务 | `node src/cdp-bridge.js jobs` | 读 `tmp/quark-jobs/` |
 | 开 Quark 通知 | `node src/cdp-bridge.js notify-enable` | 默认权限是关的，首次需开 |
@@ -47,13 +47,14 @@
 ## 异步下载（推荐大文件）
 
 ```bash
-node src/cdp-bridge.js download --name 大文件.mp4 --save-path D:\tmp\dl --async   # 立即返回 jobId
+node src/cdp-bridge.js download --name 大文件.mp4 --async     # 立即返回 jobId；默认 <工具>/tmp/downloads
 node src/cdp-bridge.js wait --job <jobId> --timeout 3600                          # 放后台跑
 ```
 
 - job 文件：`tmp/quark-jobs/<jobId>.json`（`state` / `file` / `download` / `notification` / `waitedMs`）。
 - 完成判据：任务 `status=FINISH` + 文件字节数匹配；通知窗只作为可读证据。
 - 后台方式二选一：当前 agent 的后台任务能力跑 `wait`；或 `--detach-wait`（WMI 独立进程）。
+- 落点：默认 `<工具>/tmp/downloads`，`--save-path` 或 `QUARK_DOWNLOAD_DIR` 可改；不要把 agent 的临时下载撒到仓库根 / 用户目录。
 
 ## 分享链接 → 转存（Node-only）
 
