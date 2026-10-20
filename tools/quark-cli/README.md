@@ -54,6 +54,27 @@ node cdp-bridge.js call --method <IPC method> --args '[...]'   # 通用 IPC 调�
 
 内部链路：`store.dispatch.downloadTask.create({savePath, infos, source})` → `createNormalTasks` → `downloadManager.shipTask({fid, name, dirFid, size, path, nodeType})`。完整事实见 [`docs/spec.md`](docs/spec.md)，操作见 [`docs/operations.md`](docs/operations.md)。
 
+### 异步下载 + 后台等待（不阻塞 agent）
+
+大文件不要在前台等。先建任务拿 `jobId`，再用后台进程等待 Quark 自己的完成信号（任务状态 + 通知窗）：
+
+```bash
+# 1) 建任务，立即返回（约 1 秒）
+node cdp-bridge.js download --name 大文件.mp4 --save-path D:\tmp\dl --async
+
+# 2) 后台等待；进程内轮询 CDP，不消耗 agent token
+node cdp-bridge.js wait --job <jobId> --timeout 3600
+
+# 3) 结果落盘：tmp/quark-jobs/<jobId>.json，含 state / file / notification
+```
+
+把第 2 步跑成 agent 的后台任务（或 `start /b` / `schtasks`），等待期间 agent 可以继续做别的事；完成时该后台任务退出，`wait` 打印一个 JSON 对象（`state=completed`、`file.bytes`、`notification`）。
+
+> 2026-10-19 实测：`permissionSwitch.notificationEnable` 默认是 **false**，Quark 不会弹完成通知。先跑一次 `node cdp-bridge.js notify-enable`（改的是客户端自己的“通知权限”开关，可逆）。
+>
+> 完整跑通记录：47,654,277 B 的 mp4 下载期间 agent 并行改文档；后台 `wait` 在 66.8 秒后退出并触发 harness 提醒，job 文件里带回 Quark 自己通知窗的内容：
+> `网盘文件下载 / 夸克网盘使?用指南.jpg / 1023.6KB 下载完成 / 查看任务列表打开本地目录`。
+
 ## 端到端配方（分享链接 → 只要其中一个 PDF）
 
 ```

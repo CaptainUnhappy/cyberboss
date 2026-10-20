@@ -23,21 +23,46 @@
  *   state                                     login + folder + task summary
  *   files [--filter <substr>] [--limit N]      list current folder entries (fid/name/size)
  *   download --fid <fid> | --name <substr>
- *            --save-path <dir> [--source <s>] [--wait <seconds>]
+ *            --save-path <dir> [--source <s>] [--wait <seconds>] [--async]
+ *   wait --job <jobId|file> [--timeout <seconds>] [--interval-ms N]
+ *                                             wait for Quark's own finish signal (no CDP input)
+ *   jobs                                      list async download jobs
+ *   prefs                                     show notification / download preferences
+ *   notify-enable                             enable Quark's own notification permission
  *   dispatch --model <name> --action <name> [--args <json-array>]
  *   call     --method <ipc method> [--channel bridge] [--args <json-array>] [--timeout-ms N]
  *   react-click --text <label> [--event click|mousedown|dblclick]
  *   eval --expr <js> | --file <path.js>
+ *
+ * Async + background pattern (no token cost while waiting):
+ *   node cdp-bridge.js download --name big.mp4 --save-path D:\tmp\dl --async
+ *   node cdp-bridge.js wait --job <jobId> --timeout 3600
+ * Run the second command as a harness background job; it polls CDP locally and prints
+ * one JSON object when Quark's download task finishes (or its notification window fires).
  *
  * Global: --page <url/title substring> (default index.html), CDP_HOST / CDP_PORT.
  * Every command prints one JSON object.
  */
 'use strict';
 const fs = require('node:fs');
+const path = require('node:path');
 
 const HOST = process.env.CDP_HOST || '127.0.0.1';
 const PORT = Number(process.env.CDP_PORT || 9222);
 const DEFAULT_PAGE = 'index.html';
+const JOB_DIR = process.env.QUARK_JOB_DIR || path.join(__dirname, '..', '..', 'tmp', 'quark-jobs');
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function ensureJobDir() { fs.mkdirSync(JOB_DIR, { recursive: true }); }
+function writeJob(file, job) { fs.writeFileSync(file, JSON.stringify(job, null, 1)); }
+function jobFile(ref) {
+  if (!ref) throw new Error('missing --job');
+  const direct = fs.existsSync(ref) ? ref : null;
+  if (direct) return direct;
+  const p = path.join(JOB_DIR, ref.endsWith('.json') ? ref : ref + '.json');
+  if (!fs.existsSync(p)) throw new Error('job not found: ' + ref + ' (dir: ' + JOB_DIR + ')');
+  return p;
+}
 
 function arg(name, def) {
   const i = process.argv.indexOf('--' + name);
@@ -63,21 +88,31 @@ class Session {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(this.wsUrl);
       this.ws = ws;
-      ws.addEventListener('open', () => resolve(this));
-      ws.addEventListener('error', () => reject(new Error('websocket error')));
+      const timer = setTimeout(() => reject(new Error('websocket timeout')), 8000);
+      ws.addEventListener('open', () => { clearTimeout(timer); resolve(this); });
+      ws.addEventListener('error', () => { clearTimeout(timer); reject(new Error('websocket error')); });
       ws.addEventListener('message', (ev) => {
         let m; try { m = JSON.parse(ev.data); } catch { return; }
-        if (m.id && this.pending.has(m.id)) { this.pending.get(m.id)(m); this.pending.delete(m.id); }
+        if (m.id && this.pending.has(m.id)) {
+          const { resolve: res, timer: t } = this.pending.get(m.id);
+          clearTimeout(t);
+          this.pending.delete(m.id);
+          res(m);
+        }
       });
-      setTimeout(() => reject(new Error('websocket timeout')), 8000);
     });
   }
   send(method, params = {}) {
     const id = ++this.id;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, (m) => (m.error ? reject(new Error(JSON.stringify(m.error))) : resolve(m.result)));
+      const timer = setTimeout(() => {
+        if (this.pending.has(id)) { this.pending.delete(id); reject(new Error('timeout: ' + method)); }
+      }, 30000);
+      this.pending.set(id, {
+        timer,
+        resolve: (m) => (m.error ? reject(new Error(JSON.stringify(m.error))) : resolve(m.result))
+      });
       this.ws.send(JSON.stringify({ id, method, params }));
-      setTimeout(() => { if (this.pending.has(id)) { this.pending.delete(id); reject(new Error('timeout: ' + method)); } }, 30000);
     });
   }
   async eval(expression) {
@@ -197,6 +232,38 @@ async function cmdDownload() {
   const result = JSON.parse(out);
   result.page = page.title;
 
+  // --async: create the task, persist a job file, return immediately. A separate
+  // `wait --job` process (ideally a harness background job) watches for completion.
+  if (arg('async', false)) {
+    if (!result.ok) return result;
+    ensureJobDir();
+    let taskId = null;
+    if (!result.isDir) {
+      const deadline = Date.now() + 4000;
+      const sess = await sessionFor(arg('page', DEFAULT_PAGE));
+      while (Date.now() < deadline && !taskId) {
+        const found = await sess.s.eval(`(() => {
+          const d = window.store.getState().downloadTask;
+          const all = [].concat(d.transportTasks || [], d.completeTasks || [], d.rootTransportTasks || [], d.rootCompleteTasks || []);
+          const t = all.find((x) => x && (x.fid === ${S(String(result.fid))} || x.name === ${S(String(result.name))}));
+          return t ? JSON.stringify({ id: t.id, status: t.status }) : null;
+        })()`);
+        if (found) taskId = JSON.parse(found).id;
+        else await sleep(250);
+      }
+      sess.s.close();
+    }
+    const jobId = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z').replace('T', '-').slice(0, 15) + '-' + String(result.fid).slice(0, 8);
+    const job = {
+      jobId, state: 'running', createdAt: new Date().toISOString(),
+      page: result.page, fid: result.fid, name: result.name, size: result.size, isDir: result.isDir,
+      savePath: String(savePath), source, taskId, notification: null, download: null, error: null
+    };
+    const file = path.join(JOB_DIR, jobId + '.json');
+    writeJob(file, job);
+    return { ok: true, async: true, jobId, jobFile: file, fid: result.fid, name: result.name, size: result.size, savePath: String(savePath), taskId };
+  }
+
   // Poll the filesystem: completion = expected file exists with the expected byte size.
   if (result.ok && !result.isDir && waitSec > 0) {
     const target = require('node:path').join(savePath, result.name);
@@ -216,6 +283,207 @@ async function cmdDownload() {
     result.download = { path: target, complete: fs.existsSync(target), bytes: fs.existsSync(target) ? fs.statSync(target).size : last, waitedMs: Date.now() - started };
   }
   return result;
+}
+
+async function cmdJobs() {
+  ensureJobDir();
+  const rows = fs.readdirSync(JOB_DIR).filter((f) => f.endsWith('.json')).sort().slice(-20).reverse().map((f) => {
+    try { const j = JSON.parse(fs.readFileSync(path.join(JOB_DIR, f), 'utf8')); return { jobId: j.jobId, state: j.state, name: j.name, createdAt: j.createdAt }; }
+    catch { return { file: f, state: 'unreadable' }; }
+  });
+  return { dir: JOB_DIR, jobs: rows };
+}
+
+async function cmdPrefs() {
+  const { s } = await sessionFor(arg('page', DEFAULT_PAGE));
+  const out = await s.eval(`(async () => {
+    const c = window.quantum.ipc.consume("IPC_CLOUDDRIVE_BRIDGE");
+    const to = (p) => Promise.race([p, new Promise((r) => setTimeout(() => r({ __timeout: true }), 5000))]);
+    const pref = await to(c.invoke({ channel: "bridge", method: "user.getUserPreference", args: [] }));
+    if (!pref || pref.__timeout) return JSON.stringify({ ok: false, error: "getUserPreference timeout" });
+    return JSON.stringify({
+      ok: true,
+      notificationEnable: pref.permissionSwitch && pref.permissionSwitch.notificationEnable,
+      notificationSwitch: pref.notificationSwitch,
+      downloadPosition: pref.downloadPosition
+    });
+  })()`);
+  s.close();
+  return JSON.parse(out);
+}
+
+async function cmdNotifyEnable() {
+  const { s } = await sessionFor(arg('page', DEFAULT_PAGE));
+  const out = await s.eval(`(async () => {
+    const c = window.quantum.ipc.consume("IPC_CLOUDDRIVE_BRIDGE");
+    const to = (p) => Promise.race([p, new Promise((r) => setTimeout(() => r({ __timeout: true }), 5000))]);
+    const pref = await to(c.invoke({ channel: "bridge", method: "user.getUserPreference", args: [] }));
+    if (!pref || pref.__timeout) return JSON.stringify({ ok: false, error: "getUserPreference timeout" });
+    const before = pref.permissionSwitch && pref.permissionSwitch.notificationEnable;
+    pref.permissionSwitch = Object.assign({}, pref.permissionSwitch, { notificationEnable: true });
+    const setRes = await to(c.invoke({ channel: "bridge", method: "user.setUserPreference", args: [pref] }));
+    const after = await to(c.invoke({ channel: "bridge", method: "user.getUserPreference", args: [] }));
+    return JSON.stringify({
+      ok: true,
+      before,
+      after: after && !after.__timeout && after.permissionSwitch && after.permissionSwitch.notificationEnable,
+      set: setRes && setRes.__timeout ? "timeout" : "ok"
+    });
+  })()`);
+  s.close();
+  return JSON.parse(out);
+}
+
+async function cmdWait() {
+  const ref = need('job');
+  const timeoutSec = Number(arg('timeout', 3600));
+  const intervalMs = Math.max(250, Number(arg('interval-ms', 1000)));
+  const file = jobFile(String(ref));
+  const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (job.state !== 'running') return job;
+
+  const started = Date.now();
+  let notification = null;
+  let browserWs = null;
+  let browserSend = null;
+
+  // Watch for Quark's own notification window (modal-notification.html) via browser-level
+  // target discovery. Best effort: if it never appears we still finish from task state.
+  try {
+    const ver = await (await fetch(`http://${HOST}:${PORT}/json/version`)).json();
+    if (ver && ver.webSocketDebuggerUrl) {
+      browserWs = new WebSocket(ver.webSocketDebuggerUrl);
+      await new Promise((resolve, reject) => {
+        browserWs.addEventListener('open', resolve);
+        browserWs.addEventListener('error', reject);
+        setTimeout(() => reject(new Error('browser websocket timeout')), 5000);
+      });
+      let bid = 0;
+      const pending = new Map();
+      browserSend = (method, params = {}, sessionId) => new Promise((resolve) => {
+        const id = ++bid;
+        pending.set(id, resolve);
+        const msg = { id, method, params };
+        if (sessionId) msg.sessionId = sessionId;
+        browserWs.send(JSON.stringify(msg));
+      });
+      browserWs.addEventListener('message', (ev) => {
+        let m; try { m = JSON.parse(ev.data); } catch { return; }
+        if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); }
+        if (m.method === 'Target.targetCreated' && m.params && m.params.targetInfo) {
+          const ti = m.params.targetInfo;
+          const url = String(ti.url || '');
+          const title = String(ti.title || '');
+          if (ti.type === 'page' && /modal-notification|notification/i.test(url + ' ' + title)) {
+            browserSend('Target.attachToTarget', { targetId: ti.targetId, flatten: true }).then((att) => {
+              const sid = att && att.result && att.result.sessionId;
+              if (!sid) return;
+              browserSend('Runtime.evaluate', { expression: "JSON.stringify({title:document.title,text:(document.body&&document.body.innerText||'').slice(0,600)})", returnByValue: true }, sid)
+                .then((r) => {
+                  const raw = r && r.result && r.result.result && r.result.result.value;
+                  try { notification = Object.assign({ targetId: ti.targetId, url, observedAt: new Date().toISOString() }, raw ? JSON.parse(raw) : {}); }
+                  catch { notification = { targetId: ti.targetId, url, observedAt: new Date().toISOString() }; }
+                }).catch(() => { notification = { targetId: ti.targetId, url, observedAt: new Date().toISOString() }; });
+            }).catch(() => {});
+          }
+        }
+      });
+      browserSend('Target.setDiscoverTargets', { discover: true }).catch(() => {});
+    }
+  } catch (e) { browserWs = null; }
+
+  const { s } = await sessionFor(arg('page', DEFAULT_PAGE));
+  const jobStartMs = Date.parse(job.createdAt) || 0;
+  const taskId = String(job.taskId || '');
+  let finalState = null;
+  let last = null;
+  try {
+    while (Date.now() - started < timeoutSec * 1000) {
+      const raw = await s.eval(`(() => {
+        const d = window.store.getState().downloadTask;
+        const fid = ${S(String(job.fid))}, name = ${S(String(job.name))};
+        const taskId = ${S(taskId)};
+        const start = ${jobStartMs};
+        const match = (x) => !!x && (taskId ? x.id === taskId : ((x.fid === fid || x.name === name) && Number(x.finishTime || 0) >= start - 2000));
+        const pick = (arr) => (arr || []).find(match) || null;
+        const done = pick(d.completeTasks) || pick(d.rootCompleteTasks);
+        const running = pick(d.transportTasks) || pick(d.rootTransportTasks);
+        const t = done || running;
+        if (!t) return JSON.stringify({ state: 'missing' });
+        return JSON.stringify({ state: done ? 'done' : 'running', id: t.id, status: t.status, name: t.name, path: t.path, size: t.size, progress: t.progress, finishTime: t.finishTime });
+      })()`);
+      last = JSON.parse(raw);
+      if (last.state === 'done') {
+        // Quark fires its own notification window right after the task turns FINISH; give it
+        // a short grace window so the caller gets the notification text, not just task state.
+        const graceUntil = Date.now() + 9000;
+        while (Date.now() < graceUntil && !notification) {
+          await sleep(250);
+          if (!notification) {
+            try {
+              const list = await (await fetch(`http://${HOST}:${PORT}/json`)).json();
+              const nt = list.find((t) => t.type === 'page' && /modal-notification/i.test(t.url || ''));
+              if (nt) {
+                notification = { targetId: nt.id, url: nt.url, title: nt.title, via: 'json-poll' };
+                try {
+                  if (nt.webSocketDebuggerUrl) {
+                    const pws = new WebSocket(nt.webSocketDebuggerUrl);
+                    await new Promise((res, rej) => {
+                      pws.addEventListener('open', res);
+                      pws.addEventListener('error', rej);
+                      setTimeout(() => rej(new Error('notification ws timeout')), 3000);
+                    });
+                    let pid = 0; const ppend = new Map();
+                    pws.addEventListener('message', (ev) => {
+                      let m; try { m = JSON.parse(ev.data); } catch { return; }
+                      if (m.id && ppend.has(m.id)) { ppend.get(m.id)(m); ppend.delete(m.id); }
+                    });
+                    const psend = (method, params = {}) => new Promise((res) => {
+                      const myId = ++pid; ppend.set(myId, res); pws.send(JSON.stringify({ id: myId, method, params }));
+                    });
+                    for (let attempt = 0; attempt < 10; attempt++) {
+                      await sleep(attempt === 0 ? 800 : 600);
+                      const er = await psend('Runtime.evaluate', { expression: "JSON.stringify({title:document.title,text:(document.body&&document.body.innerText||'').slice(0,800)})", returnByValue: true });
+                      const raw = er && er.result && er.result.result && er.result.result.value;
+                      if (raw) {
+                        const got = JSON.parse(raw);
+                        if (got && (got.text || got.title)) { Object.assign(notification, got); break; }
+                      }
+                    }
+                    try { pws.close(); } catch {}
+                  }
+                } catch {}
+              }
+            } catch {}
+          }
+        }
+        const status = String(last.status || '').toUpperCase();
+        const ok = status === 'FINISH' || status === 'FINISHED' || status === 'SUCCESS' || status === 'COMPLETE';
+        finalState = ok ? 'completed' : 'failed';
+        if (!ok) job.error = 'task status ' + last.status;
+        break;
+      }
+      await sleep(intervalMs);
+    }
+  } finally {
+    s.close();
+    if (browserWs) { try { browserWs.close(); } catch {} }
+  }
+
+  if (!finalState) finalState = 'timeout';
+  job.state = finalState;
+  job.notification = notification;
+  job.download = last;
+  job.waitedMs = Date.now() - started;
+  job.finishedAt = new Date().toISOString();
+  if (finalState === 'completed' && job.name) {
+    const target = path.join(job.savePath, job.name);
+    job.file = { path: target, exists: fs.existsSync(target), bytes: fs.existsSync(target) ? fs.statSync(target).size : null, expected: job.size };
+    if (job.file.exists && job.file.expected && job.file.bytes !== job.file.expected) finalState = 'failed', job.error = 'file size mismatch';
+    job.state = finalState;
+  }
+  writeJob(file, job);
+  return job;
 }
 
 async function cmdDispatch() {
@@ -325,7 +593,7 @@ async function cmdEval() {
 
 async function main() {
   const cmd = process.argv[2];
-  const commands = { targets: cmdTargets, state: cmdState, files: cmdFiles, download: cmdDownload, dispatch: cmdDispatch, call: cmdCall, 'react-click': cmdReactClick, eval: cmdEval };
+  const commands = { targets: cmdTargets, state: cmdState, files: cmdFiles, download: cmdDownload, wait: cmdWait, jobs: cmdJobs, prefs: cmdPrefs, 'notify-enable': cmdNotifyEnable, dispatch: cmdDispatch, call: cmdCall, 'react-click': cmdReactClick, eval: cmdEval };
   const fn = commands[cmd];
   if (!fn) {
     console.error('usage: cdp-bridge.js <' + Object.keys(commands).join('|') + '> [options]');
@@ -333,6 +601,7 @@ async function main() {
   }
   const out = await fn();
   console.log(JSON.stringify(out, null, 1));
+  process.exit(0);
 }
 
 main().catch((e) => { console.error('ERROR ' + e.message); process.exit(1); });

@@ -3,7 +3,7 @@
 开工前读这页。**这是唯一会天天变的地方**：规则在 AGENTS.md，事实在 spec.md。
 更新约定：改完东西就改这页，并在 history.md 顶部加一行。
 
-**一句话**：分享链接「读取 → 逐层进入 → 勾选 → 保存 → 转存核验」已跑通（CDP 通道）；**本地下载已可无鼠标、无焦点完成**（`cdp-bridge.js` 直调 Redux store，2026-10-19 实测 PDF/JPG 落盘）。下一步把同一模式覆盖上传 / 分享 / 批量与更大文件。**环境已重验**：客户端在 agent 会话（Windows Session 8）+ CDP 可用，不再依赖 RDP 隔离栈。
+**一句话**：分享链接「读取 → 逐层进入 → 勾选 → 保存 → 转存核验」已跑通（CDP 通道）；**本地下载已可无鼠标、无焦点完成**（`cdp-bridge.js` 直调 Redux store）；大文件走 `--async` + 后台 `wait`，完成时后台任务退出提醒 agent，等待期间不占 token。下一步把同一模式覆盖上传 / 分享 / 批量。**环境已重验**：客户端在 agent 会话（Windows Session 8）+ CDP 可用，不再依赖 RDP 隔离栈。
 
 ## 已完成
 
@@ -16,12 +16,13 @@
 - 2026-10-19：建立文档规范（AGENTS.md + docs/ + test/ 归位，一次性脚本移入 test/）。
 - 2026-10-19：重验运行环境 —— 在 agent 会话（Windows Session 8）启动客户端 + CDP 9222；`status` 识别窗口，`list-targets` 返回 6 个页面（首页 / 分享链接 / 收银台 / PDF 预览等）。
 - 2026-10-19：用 REA CLI 分析客户端 JS（`app.asar` 目录，12 个源，evidence `ev_4de46f94…`）；新增 `cdp-bridge.js`，实测无鼠标 / 无焦点下载 PDF（1,028,784 B）与 JPG（1,048,183 B）成功。
+- 2026-10-19：新增异步模式 `download --async` + `wait`（后台进程轮询，不消耗 token）+ `jobs` / `prefs` / `notify-enable`；把 `wait` 挂成 agent 后台任务，完成即退出并带回 Quark 任务状态 / 通知。实测 47 MB mp4：后台 `wait` 66.8 秒退出、通知窗文本完整捕获，下载期间 agent 并行改文档。
 
 ## 下一步
 
 1. **用同一模式覆盖更多操作**：从 `store.dispatch` 枚举并实测上传 / 分享 / 批量 / 建文件夹等 model action；优先补 `dispatch` 的 payload 样例。
-2. **大文件与失败路径**：断点续传、磁盘空间不足、任务暂停/恢复（`downloadTask.pause/resume/remove`）各跑一次，把判据写回 spec。
-3. 客户端升级后重标 UI 常量，并检查 `window.store` / `quantum.ipc` 接口是否变化（改完同步 `docs/spec.md`）。
+2. **失败路径**：磁盘空间不足、任务暂停/恢复（`downloadTask.pause/resume/remove`）、网络中断各跑一次，把判据写回 spec；大文件已验证到 47 MB。
+3. 客户端升级后重标 UI 常量，并检查 `window.store` / `quantum.ipc` / `wait` 依赖的 `downloadTask` 字段是否变化（改完同步 `docs/spec.md`）。
 4. `test/lab` 里的探针按需提升为运行本体 —— 先确认真的会反复用，再动手。
 
 ## 工具清单

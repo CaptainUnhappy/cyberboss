@@ -64,6 +64,12 @@
 | 下载链路 | `store.dispatch.downloadTask.create({savePath, infos, source, extraParams})` → `createNormalTasks` → `downloadManager.shipTask({fid, name, dirFid, size, path, nodeType})`；`infos[i]` 需 `fid` / `file_name` / `size` / `file`（文件为 true），`dir_fid` 取 `pdir_fid` | `dist/renderer/index.js`（downloadTask model）；2026-10-19 实测 |
 | 无输入下载 | 客户端窗口在屏幕外 `(-25600,-25600)`、`hasFocus=false` 时，`cdp-bridge.js download` 仍把 `夸克网盘使用指南.pdf`（1,028,784 B）与 `.jpg`（1,048,183 B）按原字节数落盘 | 2026-10-19 实测；`downloadTask.completeTasks` 6 → 8 |
 | 分享窗内部 | `window.store` 的 model 为 `app` / `user` / `preview` / `search` / `modal` / `multipleShare`；同样有 `quantum.ipc` | 2026-10-19 CDP 实测 |
+| 下载任务状态 | `downloadTask.completeTasks[i]` 的字段：`id` / `fid` / `name` / `path` / `size` / `progress` / `status`（成功为 `FINISH`）/ `finishTime`；任务也在 `rootCompleteTasks` | 2026-10-19 实测（47,654,277 B mp4） |
+| Quark 完成通知 | 独立渲染窗 `modal-notification.html`（窗口名 `notification`，346x150，alwaysOnTop）；主进程 `notification.showNotificationWindow` 创建 | `dist/main/main.js` 通知路由 + 2026-10-19 代码路径确认 |
+| 通知开关 | `user.getUserPreference()` 返回 `permissionSwitch.notificationEnable`（默认 **false**）与 `notificationSwitch.downloadEnable`（默认 true）；两者都真才弹通知 | `dist/main/main.js` 默认配置；2026-10-19 实测该账号 `notificationEnable=false` |
+| 异步任务文件 | `tmp/quark-jobs/<jobId>.json`：`state`（running/completed/failed/timeout）、`fid/name/size/savePath`、`download`、`file`、`notification`、`waitedMs` | `cdp-bridge.js` 2026-10-19 |
+| 通知窗内容（实测） | `title=通知`；正文：`网盘文件下载` / `夸克网盘使用指南.jpg` / `1023.6KB  下载完成` / `查看任务列表打开本地目录`；目标 URL `uccd://cloud.quark/clouddrive/renderer/modal-notification.html` | 2026-10-19 `wait` 抓取（JPG 1,048,183 B） |
+| 异步下载基线 | mp4 47,654,277 B：`download --async` → 后台 `wait` 66,791 ms 后返回 `state=completed`、`download.status=FINISH`、`file.bytes=47,654,277`、通知窗文本完整；下载期间 agent 并行执行其他任务，完成时由 harness 后台任务退出提醒 | 2026-10-19 实测 |
 | React handler | 元素上的 `__reactProps$*` 保留 `onClick` / `onMouseDown`，可直接调用（传最小事件对象） | 2026-10-19 实测（`文件` 标签成功触发） |
 | 应用包结构 | `Resources\app.asar` 是**目录**（`dist/main` / `dist/preloads` / `dist/renderer` / `node_modules`）；真正的 ASAR 归档是 `Resources\app_asar.dll`（246,654,616 B，首部即 ASAR JSON） | 2026-10-19 文件系统实测 |
 | REA 分析 | REA CLI 6.4.0 可分析该 app 目录（12 个 JS 源，evidence `ev_4de46f94…`）；REA 的 CDP `list-browser-targets` 只收 HTTP(S)，`uccd://` 页面被列为 unsupported | 2026-10-19 本机实测；完整 JSON 在 `tmp/rea-quark-subset.json`（不入库） |

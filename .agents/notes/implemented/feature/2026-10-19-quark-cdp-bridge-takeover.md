@@ -26,10 +26,20 @@ Status: implemented
 | `call --method <ipc> [--channel bridge] [--args]` | 通用 IPC 调用（带超时） |
 | `react-click --text <label> [--event]` | 直调 React handler（不依赖指针） |
 | `eval --expr/--file` | 任意页面内 JS |
+| `download --async` / `wait --job` / `jobs` | 异步下载：建任务立即返回 jobId；后台进程等 Quark 完成信号并写回任务文件 |
+| `prefs` / `notify-enable` | 读写通知偏好；打开 Quark 自己的完成通知权限 |
 
 下载的内部链路（`dist/renderer/index.js` 里的 downloadTask model）：
 
 `store.dispatch.downloadTask.create({savePath, infos, source, extraParams})` → `createNormalTasks` → `downloadManager.shipTask({fid, name, dirFid, size, path, nodeType})`；`infos[i]` 用当前目录的 file 对象补 `dir_fid = pdir_fid`、`file = true`。
+
+**异步 + 后台提醒（2026-10-19 追加）**：大文件前台等待会占住 agent 回合，因此把"建任务"和"等完成"拆开：
+
+1. `download --async`：dispatch 后把 job 元数据写进 `tmp/quark-jobs/<jobId>.json`（fid/name/size/savePath/taskId），立即返回。
+2. `wait --job <id>`：每 1s 通过 CDP 读一次 `downloadTask`（本地 IPC，不消耗 token），按 `taskId` 精确匹配新任务（不能只按 fid/name——同名历史任务会造成误判，已踩过），完成后留 6 秒抓 Quark 自己的通知窗（`modal-notification.html`，浏览器级 `Target.setDiscoverTargets` + `Target.attachToTarget` 读取文本），写回 job 文件并 exit。
+3. 把 `wait` 挂成 agent 的后台任务：进程退出即触发 harness 提醒，agent 在下载期间可以并行做别的事。
+
+Quark 的通知需要两个开关都为真：`permissionSwitch.notificationEnable`（本机实测默认 **false**）与 `notificationSwitch.downloadEnable`（默认 true）。新增 `notify-enable` 调 `user.setUserPreference` 打开前者（客户端自己的设置，可逆）。
 
 REA 的使用（用户指定）：本会话的 REA MCP 桥不可用（任何 `mcp__rea__*` 调用都在 dispatch 前被中止），改用本机 `rea` CLI 6.4.0：
 
@@ -46,6 +56,9 @@ REA 的使用（用户指定）：本会话的 REA MCP 桥不可用（任何 `mc
 - 两次均无鼠标事件、无前台切换；`downloadTask.completeTasks` 由 6 增至 8；
 - `dispatch --model downloadTask --action updateTasks` 正常返回 `{"type":"downloadTask/updateTasks"}`；
 - `react-click --text 文件` 命中并调用了 `onClick`（返回 `handled: null`）；
+- 异步：`download --async` 后立即启动 `wait` 作为后台任务，47,654,277 B 的 mp4 下载期间 agent 并行改文档；后台任务完成时触发 in-session 提醒（DSH 后台 job 退出），耗时 66,791 ms；job 文件记录 `state=completed`、`file.bytes=47,654,277`、`download.status=FINISH`；
+- 通知：`notify-enable` 把 `permissionSwitch.notificationEnable` 从 false 改为 true 后，`wait` 抓到 Quark 自己的通知窗（`modal-notification.html`，title `通知`），正文为 `网盘文件下载 / 夸克网盘使用指南.jpg / 1023.6KB 下载完成 / 查看任务列表打开本地目录`（JPG 1,048,183 B，waitedMs 5,326）；
+- 踩坑：`wait` 最初只按 fid/name 匹配 `completeTasks`，被同名历史任务骗过（6 秒即返回、文件尚未落盘）；改为优先按 `taskId` 精确匹配，并对 fid/name 回退加 `finishTime >= job.createdAt` 约束。
 - `call --method clouddrive.getSystemInfo` 返回 `method ... not found`（桥是通的）；`clouddrive.getRecentDirs` 超时（转发方法没有响应）—— 因此 `call` / `dispatch` 都加了超时。
 
 文档与 README 已同步（`README.md` 新增"无鼠标接管"节、`docs/spec.md` 新增"渲染层内部接口"表、`docs/operations.md` 新增命令表与踩坑、`docs/status.md` / `docs/history.md` 回填）。`npm run verify-notes` 通过。
@@ -57,6 +70,8 @@ REA 的使用（用户指定）：本会话的 REA MCP 桥不可用（任何 `mc
 - **只用 CDP 的 Input.dispatchMouseEvent 点 React 元素**：最强理由是改动最小，不碰应用内部。否决原因：动作栏按钮对任何输入事件都无反应（2026-09-18 已逐一排除），且"点元素"最终仍要落到 handler 或 store，既然能直接调用就没理由再模拟指针。
 - **走网页版 / 后端 API（带 cookie）**：最强理由是彻底脱离客户端，可服务器化。否决原因：需要解密客户端 cookie 并复现签名头，账号风控与维护成本最高；本次目标只需"本机无鼠标自动化"，渲染层直调已足够。
 - **把能力塞进 `quarkctl.py`（原生层）**：最强理由是保持单一 CLI 入口。否决原因：该能力完全建立在 CDP + 渲染层 JS 上，放进 Python 只会增加一层调用；新增 `cdp-bridge.js` 与既有 `cdp-*.js` 同层，职责清晰。
+- **异步等待用前台阻塞（agent 在 `download` 里等）**：最强理由是调用方只写一条命令、结果直接返回。否决原因：等待期间 agent 回合被占住，大文件（47 MB 约 40 秒，2 GB 更久）会白烧 token/时间；改用 `--async` + 后台 `wait`，进程退出由 harness 提醒，下载期间可并行做别的。
+- **只轮询目标文件是否出现，不抓 Quark 通知**：最强理由是最稳、不依赖客户端内部事件。否决原因：文件出现 ≠ 任务成功（目录/多文件/失败重试），而且用户明确要求用 Quark 自己的通知；实现里两者都留：任务状态是成功判据，通知窗是"完成提醒"的可读证据。
 
 ## Consequences
 

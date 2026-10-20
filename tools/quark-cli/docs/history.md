@@ -2,6 +2,7 @@
 
 一行一次会话，新的在最上面。**只读前 10 行**，更早的按需往下翻，不要整份读进来。
 
+- 2026-10-19 · 异步下载：`download --async` + 后台 `wait`（`tmp/quark-jobs/*.json`），完成时后台任务退出提醒 agent；`notify-enable` 打开 Quark 通知权限，`wait` 抓 Quark 通知窗（实测 mp4 47 MB / 66.8 s，通知文本完整）。
 - 2026-10-19 · 无鼠标接管：REA CLI 分析客户端 JS 后新增 `cdp-bridge.js`（store / IPC / React handler 直调）；实测下载 PDF 1,028,784 B 与 JPG 1,048,183 B，客户端窗口在屏幕外、无焦点。
 - 2026-10-19 · 重验运行环境：客户端在 agent 会话（Windows Session 8）启动 + CDP 9222 可用，`list-targets` 返回 6 个页面（首页 / 分享链接 / 收银台 / PDF 预览）。
 - 2026-10-19 · 建立文档规范：AGENTS.md + docs/（spec / operations / status / history）+ test/scripts & test/lab 归位；22 个一次性脚本移出根目录，删空目录；README 保留为完整实验记录。

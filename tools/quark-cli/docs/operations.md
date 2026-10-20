@@ -65,7 +65,11 @@
 |---|---|---|
 | `state` | 登录态 / 当前目录 / 任务计数 | `node cdp-bridge.js state` |
 | `files` | 当前目录条目（fid / name / size） | `node cdp-bridge.js files --filter pdf` |
-| `download` | 建下载任务并轮询落盘 | `node cdp-bridge.js download --name "指南.pdf" --save-path D:\tmp\dl --wait 60` |
+| `download` | 建下载任务并轮询落盘；`--async` 立即返回 `jobId` | `node cdp-bridge.js download --name "指南.pdf" --save-path D:\tmp\dl --wait 60` |
+| `wait` | 后台等 Quark 完成信号（任务状态 + 通知窗），不阻塞 agent | `node cdp-bridge.js wait --job <jobId> --timeout 3600` |
+| `jobs` | 列出异步任务 | `node cdp-bridge.js jobs` |
+| `prefs` | 查看通知 / 下载偏好 | `node cdp-bridge.js prefs` |
+| `notify-enable` | 打开 Quark 自己的通知权限（默认 false） | `node cdp-bridge.js notify-enable` |
 | `dispatch` | 通用 model action | `node cdp-bridge.js dispatch --model downloadTask --action createNormalTasks --args '[...]'` |
 | `call` | 通用 IPC 调用（带超时） | `node cdp-bridge.js call --method clouddrive.getRecentFiles --timeout-ms 3000` |
 | `react-click` | 直调元素的 React onClick / onMouseDown | `node cdp-bridge.js react-click --text 文件` |
@@ -73,9 +77,20 @@
 
 全局参数：`--page <url/title 子串>`（默认 `index.html`）、`CDP_HOST` / `CDP_PORT`。
 
+`wait` 的 `notification` 字段（Quark 自己的通知窗）：`{ targetId, url, title, text, via }`。实测 `title="通知"`，`text` 形如 `网盘文件下载 / 夸克网盘使用指南.jpg / 1023.6KB 下载完成 / 查看任务列表打开本地目录`；窗口只显示几秒，`wait` 会在任务 `FINISH` 后留最多 9 秒抓它，并通过该通知页自己的 CDP 连接读取正文。
+
 内部链路（排查用）：`download` → `store.dispatch.downloadTask.create({savePath, infos, source})` → `createNormalTasks` → `downloadManager.shipTask({fid, name, dirFid, size, path, nodeType})`。
 
 实测判据：文件按预期字节数落盘即成功（2026-10-19：PDF 1,028,784 B、JPG 1,048,183 B），与窗口是否可见、是否有焦点无关。
+
+**异步模式（推荐给大文件）**：
+
+```bash
+node cdp-bridge.js download --name 大文件.mp4 --save-path D:\tmp\dl --async   # 立即返回 jobId
+node cdp-bridge.js wait --job <jobId> --timeout 3600                          # 放到后台跑
+```
+
+`download --async` 把任务写进 `tmp/quark-jobs/<jobId>.json`；`wait` 进程每 1 秒读一次 CDP（本地 IPC，不消耗 agent token），完成条件：Quark 任务进入 `completeTasks` 且 `status=FINISH`。完成前会给 Quark 自己的通知窗留 6 秒抓取窗口，结果里带 `notification`（含通知文本，取不到则为 null）。`wait` 结束时写回 job 文件并打印 JSON，因此可以当 agent 的后台任务用——退出即提醒。
 
 ## 端到端配方（分享链接 → 转存 → 下载）
 
@@ -113,6 +128,8 @@
 10. **REA CLI 的 `list-browser-targets` 只收 HTTP(S)**：Quark 页面是 `uccd://` 自定义 scheme，会被全部排除（`unsupported_url`）；枚举页面用 `cdp-ops.js list-targets` 或原始 CDP `/json`。
 11. **部分 IPC 方法会一直不返回**（转发到其他窗口、目标窗口没起）：`call` 与 `dispatch` 都带超时，超时不要重试同一方法；换 `dispatch` 走 store 内部链路更可靠。
 12. **`download` 只处理当前目录**：先 `files` 确认目标在 `allFiles.list` 里；跨目录要先在页面里导航（或用 `cdp-ops.js share-enter` / 主页面切目录），`savePath` 必须可写。
+13. **Quark 自己的完成通知默认是关的**：`permissionSwitch.notificationEnable=false` 时不会弹通知窗；先 `notify-enable`。通知窗可能只显示几秒，`wait` 会抓它的标题/文本；抓不到时仍会按任务状态收尾（`notification=null`）。
+14. **长任务不要在前台 `download` 等**：用 `--async` + 后台 `wait`；前台等待会占住当前 agent 回合。
 
 ## 截图索引（不落库）
 
