@@ -2,6 +2,7 @@
 
 一行一次会话，新的在最上面。**只读前 10 行**。
 
+- 2026-10-20 · 去掉硬编码路径：客户端 exe 自动发现（env → 运行进程 → App Paths → 常见目录）；`cmd\quark-share-save.cmd` 改走 `launch`，不再写死安装路径；docs 里机器路径改为相对/自动发现。
 - 2026-10-20 · 下载落点：默认目录改为 `<工具>/downloads`（`QUARK_DOWNLOAD_DIR` 覆盖），清理测试下载 / job / REA 临时文件。
 - 2026-10-20 · 目录收敛：`cdp-*.js` 全部移入 `src/`；根目录只保留文档与目录，命令路径改为 `node src/cdp-bridge.js ...`；cmd 脚本同步。
 - 2026-10-19 · 精简：删除 `quarkctl.py`（Python + ctypes 原生层）与 `cmd\quarkctl.cmd`；`e2e-share-pdf.cmd` 改 Node-only；项目只依赖 Node ≥ 22。

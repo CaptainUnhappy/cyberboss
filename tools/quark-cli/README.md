@@ -79,9 +79,9 @@ node src/cdp-ops.js main-list --filter <关键字>     # 成功判据：转存�
 
 ## 便携 / 任意 agent / 另一台电脑
 
-- 复制整个 `tools/quark-cli/` 即可；零 npm/pip 依赖，Node ≥ 22。
-- 客户端需同一版本并已登录（本机验证 `6.6.7.727`）；`node src/cdp-bridge.js launch` 会自动带调试端口启动。
-- 配置（环境变量，都有默认值）：`QUARK_CLIENT_EXE`（客户端 exe）、`QUARK_DOWNLOAD_DIR`（下载目录，默认 `<工具>/downloads`）、`QUARK_JOB_DIR`（任务目录，默认 `<工具>/tmp/quark-jobs`）、`CDP_HOST` / `CDP_PORT`（默认 `127.0.0.1:9222`）。
+- 复制整个 `quark-cli/` 目录即可；零 npm/pip 依赖，Node ≥ 22。**代码里没有绝对路径**：job / 下载目录都相对工具目录，客户端 exe 自动发现（`QUARK_CLIENT_EXE` → 运行进程 → App Paths → 常见目录）。
+- 客户端需同一版本并已登录（本机验证 `6.6.7.727`）；`node src/cdp-bridge.js launch` 自动发现客户端并带调试端口启动；发现失败时用 `--exe` 或 `QUARK_CLIENT_EXE`。
+- 配置（环境变量，都有默认值）：`QUARK_CLIENT_EXE`（客户端 exe，缺省自动发现）、`QUARK_DOWNLOAD_DIR`（默认 `<工具>/downloads`）、`QUARK_JOB_DIR`（默认 `<工具>/tmp/quark-jobs`）、`CDP_HOST` / `CDP_PORT`（默认 `127.0.0.1:9222`）。
 - 换机先跑 `node src/cdp-bridge.js doctor`；缺什么它会直接报。
 
 ## 注意 / 踩坑

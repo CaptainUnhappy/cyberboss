@@ -12,6 +12,7 @@
 - 2026-10-19：异步模式 `download --async` + `wait` + `notify-enable`；47 MB mp4 后台等待 66.8 秒，通知窗文本完整。
 - 2026-10-19：便携化：`QUARK_*` 环境变量、自包含 job 目录、`doctor`、`--detach-wait`（WMI）；仓库外拷贝目录实测可用。
 - 2026-10-20：默认下载目录收敛到 `<工具>/downloads`（`QUARK_DOWNLOAD_DIR` 可覆盖）；清理了本轮测试下载与 REA 临时文件。
+- 2026-10-20：去掉硬编码路径：客户端 exe 自动发现（env → 运行进程 → App Paths → 开始菜单/固定盘浅扫），代码与文档 0 绝对路径；工具整目录移动后 `doctor` / `launch` / 下载均可用。
 - 2026-10-20：目录收敛：6 个运行脚本移入 `src/`，根目录只剩 `AGENTS.md` / `README.md` + 目录；`node src/cdp-bridge.js ...` 为新的调用路径。
 - 2026-10-19：Node-only 闭环 `launch`（WMI 启动 + CDP 等待）；**删除 `quarkctl.py` / `cmd\quarkctl.cmd`，移除 Python + ctypes 依赖**。
 
@@ -26,15 +27,15 @@
 
 | 工具 | 版本 | 位置 | 用途 | 状态 |
 |---|---|---|---|---|
-| Node.js | v24.14.1 | `C:\Program Files\nodejs\node.exe` | 全部脚本（需 ≥ 22） | 可用 |
-| 夸克网盘客户端 | 6.6.7.727 | `D:\Tools\QuarkCloudDrive\quark_cloud_drive.exe` | 被驱动目标 | 2026-10-19 实测可 CDP 驱动 |
+| Node.js | v24.14.1 | PATH（需 ≥ 22） | 全部脚本 | 可用 |
+| 夸克网盘客户端 | 6.6.7.727 | 自动发现（`QUARK_CLIENT_EXE` 可覆盖） | 被驱动目标 | 2026-10-19 实测可 CDP 驱动 |
 | Chromium DevTools | 随客户端 | `127.0.0.1:9222` | CDP 通道 | `launch` 自动带端口 |
-| REA CLI | 6.4.0 | `C:\Users\79388\AppData\Roaming\npm\rea` | JS / Electron 静态分析 | 可用（无 Ghidra / IDA） |
+| REA CLI | 6.4.0（可选） | PATH | JS / Electron 静态分析 | 可用（无 Ghidra / IDA） |
 
 ## 环境 / 版本台账
 
-- 仓库根：`D:\Projects\cyberboss`（工具可单独拷走）；工具目录：`tools\quark-cli`。
-- 客户端 exe：`6.6.7.727`，14,082,608 字节，2026-04-30；SHA-256 `f0f1e1e6eb2fe0f5238b65795b90fa586ce3aefa4c5d611952472f50b54cb9cd`。**升级后重记**。
+- 工具目录：`<解压目录>\quark-cli`（可整体移动；代码不依赖绝对路径，客户端路径自动发现）。
+- 客户端 exe：`6.6.7.727`，14,082,608 字节，2026-04-30；SHA-256 `f0f1e1e6eb2fe0f5238b65795b90fa586ce3aefa4c5d611952472f50b54cb9cd`。**路径由 `findClientExe()` 自动发现，升级后重记 hash**。
 - 配置：`QUARK_CLIENT_EXE`（客户端路径）、`QUARK_JOB_DIR`（任务目录，默认 `<工具>/tmp/quark-jobs`）、`CDP_HOST` / `CDP_PORT`（默认 `127.0.0.1:9222`）。
 - 运行会话（2026-10-19）：agent 会话（Windows Session 8，Console）+ CDP；历史：2026-09-18 在 RDPWrap session 4，2026-10-01 退场。
 - 本机 OS：Windows `10.0.26200.9457`（2026-10-19 记录）。

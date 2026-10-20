@@ -14,7 +14,7 @@
  * foreground window, no coordinates.
  *
  * Proven path (2026-10-19):
- *   node cdp-bridge.js download --name "夸克网盘使用指南.pdf" --save-path D:\tmp\dl
+ *   node src/cdp-bridge.js download --name "夸克网盘使用指南.pdf"
  * landed the file byte-for-byte (1,028,784 bytes) while the client window stayed
  * off-screen and unfocused.
  *
@@ -40,7 +40,7 @@
  *   eval --expr <js> | --file <path.js>
  *
  * Async + background pattern (no token cost while waiting):
- *   node cdp-bridge.js download --name big.mp4 --save-path D:\tmp\dl --async
+ *   node src/cdp-bridge.js download --name big.mp4 --async
  *   node cdp-bridge.js wait --job <jobId> --timeout 3600
  * Run the second command as a harness background job; it polls CDP locally and prints
  * one JSON object when Quark's download task finishes (or its notification window fires).
@@ -68,6 +68,62 @@ function wmiCreate(cmdline) {
   const created = JSON.parse(raw);
   if (created.ReturnValue !== 0) throw new Error('WMI ReturnValue ' + created.ReturnValue);
   return { pid: created.ProcessId, method: 'wmi' };
+}
+
+function regAppPath(key) {
+  try {
+    const out = require('node:child_process').execFileSync('reg', ['query', key, '/ve'], { encoding: 'utf8', timeout: 10000, windowsHide: true });
+    const m = out.match(/REG_SZ\s+(.+)$/m);
+    const val = m && m[1].trim();
+    if (val && fs.existsSync(val)) return val;
+  } catch {}
+  return null;
+}
+
+function discoverViaPowerShell() {
+  try {
+    const { execFileSync } = require('node:child_process');
+    const ps = [
+      "$sh = New-Object -ComObject WScript.Shell",
+      "$c = @()",
+      "foreach($d in @($env:ProgramData, $env:APPDATA)) { $p = Join-Path $d 'Microsoft\\Windows\\Start Menu\\Programs'; if (Test-Path $p) { Get-ChildItem $p -Recurse -Filter *.lnk -ErrorAction SilentlyContinue | ForEach-Object { $t = $sh.CreateShortcut($_.FullName).TargetPath; if ($t -match 'quark_cloud_drive') { $c += $t } } } }",
+      "foreach($r in (Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -ne $null } | ForEach-Object { $_.Root })) { Get-ChildItem $r -Directory -ErrorAction SilentlyContinue | ForEach-Object { $a = Join-Path $_.FullName 'QuarkCloudDrive\\quark_cloud_drive.exe'; if (Test-Path $a) { $c += $a }; $b = Join-Path $_.FullName 'Programs\\QuarkCloudDrive\\quark_cloud_drive.exe'; if (Test-Path $b) { $c += $b } } }",
+      "$c | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1"
+    ].join('; ');
+    const out = execFileSync('powershell', ['-NoProfile', '-Command', ps], { encoding: 'utf8', timeout: 45000, windowsHide: true }).trim();
+    const hit = out.split(/\r?\n/).map((l) => l.trim()).find((l) => l && fs.existsSync(l));
+    return hit || null;
+  } catch { return null; }
+}
+
+function findClientExe() {
+  const env = process.env.QUARK_CLIENT_EXE || process.env.CYBERBOSS_QUARK_EXE;
+  if (env && fs.existsSync(env)) return { exe: env, source: 'env' };
+  try {
+    const { execFileSync } = require('node:child_process');
+    const out = execFileSync('powershell', ['-NoProfile', '-Command', '(Get-Process quark_cloud_drive -ErrorAction SilentlyContinue | Select-Object -First 1).Path'], { encoding: 'utf8', timeout: 20000, windowsHide: true }).trim();
+    if (out && fs.existsSync(out)) return { exe: out, source: 'running-process' };
+  } catch {}
+  for (const key of [
+    'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\quark_cloud_drive.exe',
+    'HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\quark_cloud_drive.exe'
+  ]) {
+    const val = regAppPath(key);
+    if (val) return { exe: val, source: 'app-paths' };
+  }
+  const scanned = discoverViaPowerShell();
+  if (scanned) return { exe: scanned, source: 'shortcut-or-drive-scan' };
+  const bases = [
+    process.env.ProgramFiles,
+    process.env['ProgramFiles(x86)'],
+    process.env.LOCALAPPDATA && require('node:path').join(process.env.LOCALAPPDATA, 'Programs')
+  ];
+  const candidates = [];
+  for (const base of bases) if (base) candidates.push(require('node:path').join(base, 'QuarkCloudDrive', 'quark_cloud_drive.exe'));
+  if (process.env.LOCALAPPDATA) candidates.push(require('node:path').join(process.env.LOCALAPPDATA, 'QuarkCloudDrive', 'quark_cloud_drive.exe'));
+  if (process.env.APPDATA) candidates.push(require('node:path').join(process.env.APPDATA, 'QuarkCloudDrive', 'quark_cloud_drive.exe'));
+  for (const c of candidates) if (fs.existsSync(c)) return { exe: c, source: 'common-dir' };
+  return null;
 }
 
 function jobFile(ref) {
@@ -343,7 +399,12 @@ async function cmdJobs() {
 }
 
 async function cmdLaunch() {
-  const exe = String(arg('exe', process.env.QUARK_CLIENT_EXE || process.env.CYBERBOSS_QUARK_EXE || 'D:\\Tools\\QuarkCloudDrive\\quark_cloud_drive.exe'));
+  let exe = String(arg('exe', '') || '');
+  if (!exe) {
+    const found = findClientExe();
+    if (found) exe = found.exe;
+  }
+  if (!exe) return { ok: false, error: 'quark_cloud_drive.exe not found', hint: 'pass --exe <path> or set QUARK_CLIENT_EXE (auto-discovery checked running process / App Paths / common install dirs)' };
   const port = Number(arg('port', PORT));
   const url = String(arg('url', ''));
   const force = !!arg('force', false);
@@ -394,7 +455,7 @@ async function cmdLaunch() {
 }
 
 async function cmdDoctor() {
-  const result = { node: process.version, cdp: null, pages: null, prefs: null, jobDir: JOB_DIR, ok: false };
+  const result = { node: process.version, cdp: null, pages: null, prefs: null, jobDir: JOB_DIR, saveDir: DEFAULT_SAVE_DIR, clientExe: findClientExe(), ok: false };
   try {
     result.cdp = { endpoint: `${HOST}:${PORT}` };
     const list = await targets();

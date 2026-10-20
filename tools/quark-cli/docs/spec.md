@@ -11,7 +11,7 @@
 
 | 事实 | 值 | 证据 |
 |---|---|---|
-| 安装路径（默认） | `D:\Tools\QuarkCloudDrive\quark_cloud_drive.exe` | 文件存在；`QUARK_CLIENT_EXE` 可覆盖 |
+| 客户端路径 | 自动发现：`QUARK_CLIENT_EXE` → 运行中的 `quark_cloud_drive.exe` 路径 → 注册表 App Paths → 常见安装目录；`launch --exe` 可显式指定 | cdp-bridge.js `findClientExe()`；2026-10-20 |
 | 客户端版本 | `6.6.7.727` | exe VersionInfo / CDP UA，2026-10-19 |
 | exe SHA-256 | `f0f1e1e6eb2fe0f5238b65795b90fa586ce3aefa4c5d611952472f50b54cb9cd` | 2026-10-19 本机 exe（14,082,608 字节） |
 | 进程名 | `quark_cloud_drive.exe` | 任务管理器 / 代码实测 |

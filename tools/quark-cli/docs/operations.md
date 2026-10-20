@@ -6,7 +6,7 @@
 
 | 操作 | 做法 | 注意 |
 |---|---|---|
-| 启动 / 重启客户端 | `node src/cdp-bridge.js launch [--url <share>] [--force]` | WMI 起独立进程；已在跑则复用 |
+| 启动 / 重启客户端 | `node src/cdp-bridge.js launch [--url <share>] [--force] [--exe <path>]` | 自动发现客户端 exe；WMI 起独立进程；已在跑则复用 |
 | 换机自检 | `node src/cdp-bridge.js doctor` | 页面数 / 登录态 / 通知开关 / 版本 / job 目录 |
 | 看客户端内部状态 | `node src/cdp-bridge.js state` | 登录态 / 当前目录 / 任务计数 |
 | 列当前目录 | `node src/cdp-bridge.js files --filter <关键字>` | 读 Redux state，只读 |

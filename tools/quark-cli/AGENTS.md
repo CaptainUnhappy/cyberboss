@@ -21,7 +21,7 @@
 
 - 驱动**夸克网盘桌面客户端**的 CLI：客户端没有 CLI / 本地 HTTP API / 可用的 URL 协议；本工具用 **CDP** 读页面，并直调渲染层内部（Redux store / IPC / React handler）——**不模拟鼠标、不抢焦点**。
 - 运行本体：`src/cdp-bridge.js`（主入口：启动 / 状态 / 下载 / 异步等待 / 通知 / 通用 dispatch+IPC）与 `src/cdp-ops.js` 等页面脚本，Node ≥ 22，零 npm 依赖；启动器在 `cmd/`。
-- **运行时只有 Node**：原生层 `quarkctl.py`（Python + ctypes）已于 2026-10-19 删除；别再引入 Python / ctypes。机器相关配置全走环境变量（`QUARK_CLIENT_EXE` / `QUARK_DOWNLOAD_DIR` / `QUARK_JOB_DIR` / `CDP_HOST` / `CDP_PORT`）；换机先 `doctor`。
+- **运行时只有 Node**：原生层 `quarkctl.py`（Python + ctypes）已于 2026-10-19 删除；别再引入 Python / ctypes。机器相关配置全走环境变量（`QUARK_CLIENT_EXE` / `QUARK_DOWNLOAD_DIR` / `QUARK_JOB_DIR` / `CDP_HOST` / `CDP_PORT`）；客户端 exe 默认自动发现；**代码里禁止写绝对路径**（工具会被整体移动）；换机先 `doctor`。
 
 ## 2. 目录约定（硬规则）
 
@@ -55,5 +55,5 @@ quark-cli/
 ## 4. 交付口径
 
 - 一次性产物放 `test/` 或系统临时目录、**不入库**；成功基线写 `README.md` + `docs/history.md` 一行，不新开副本。
-- 便携底线：不新增 npm/pip 依赖；机器相关配置只走环境变量；文档不依赖 monorepo 私有路径（跨仓库笔记只作参考）。
+- 便携底线：不新增 npm/pip 依赖；路径只用 `__dirname` 派生 / 环境变量 / 自动发现，**禁止绝对路径**；文档不依赖 monorepo 私有路径。
 
