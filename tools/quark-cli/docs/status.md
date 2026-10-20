@@ -3,7 +3,7 @@
 开工前读这页。**这是唯一会天天变的地方**：规则在 AGENTS.md，事实在 spec.md。
 更新约定：改完东西就改这页，并在 history.md 顶部加一行。
 
-**一句话**：分享链接「读取 → 逐层进入 → 勾选 → 保存 → 转存核验」已跑通（CDP 通道）；本地下载仍卡在「按下动作栏下载按钮」这一步，需要人工点一下，之后 `picker` / `verify` 接手。**环境已重验（2026-10-19 22:45）**：客户端可在当前 agent 会话（Windows Session 8）带 `--remote-debugging-port=9222` 启动，`list-targets` 返回 6 个 page target；不再依赖 RDP 隔离栈。
+**一句话**：分享链接「读取 → 逐层进入 → 勾选 → 保存 → 转存核验」已跑通（CDP 通道）；**本地下载已可无鼠标、无焦点完成**（`cdp-bridge.js` 直调 Redux store，2026-10-19 实测 PDF/JPG 落盘）。下一步把同一模式覆盖上传 / 分享 / 批量与更大文件。**环境已重验**：客户端在 agent 会话（Windows Session 8）+ CDP 可用，不再依赖 RDP 隔离栈。
 
 ## 已完成
 
@@ -15,12 +15,14 @@
 - 2026-10-01：RDP 隔离会话栈退场（repo-wide，commit 4567902）→ quark-cli 的 session 4 运行前提失效；2026-10-19 复核账号与任务均已禁用。
 - 2026-10-19：建立文档规范（AGENTS.md + docs/ + test/ 归位，一次性脚本移入 test/）。
 - 2026-10-19：重验运行环境 —— 在 agent 会话（Windows Session 8）启动客户端 + CDP 9222；`status` 识别窗口，`list-targets` 返回 6 个页面（首页 / 分享链接 / 收银台 / PDF 预览等）。
+- 2026-10-19：用 REA CLI 分析客户端 JS（`app.asar` 目录，12 个源，evidence `ev_4de46f94…`）；新增 `cdp-bridge.js`，实测无鼠标 / 无焦点下载 PDF（1,028,784 B）与 JPG（1,048,183 B）成功。
 
 ## 下一步
 
-1. **动作栏那一下**（唯一硬缺口）：① 在 agent 会话（Session 8）里注入真实指针，试 `click` / `clickwin`（窗口先挪回屏幕）；② 客户端有其它开无障碍的方式后走 UIA `Invoke`（`--force-renderer-accessibility` 本机已证明会弹「发生个人资料错误」，暂不可用）；③ 绕开客户端走网页版 / 后端 API（需要账号 cookie，成本最高）。
-2. 客户端升级后重标 UI 常量：行高、工具栏按钮坐标、保存对话框标题（改完同步 `docs/spec.md`）。
-3. `test/lab` 里的探针按需提升为运行本体 —— 先确认真的会反复用，再动手。
+1. **用同一模式覆盖更多操作**：从 `store.dispatch` 枚举并实测上传 / 分享 / 批量 / 建文件夹等 model action；优先补 `dispatch` 的 payload 样例。
+2. **大文件与失败路径**：断点续传、磁盘空间不足、任务暂停/恢复（`downloadTask.pause/resume/remove`）各跑一次，把判据写回 spec。
+3. 客户端升级后重标 UI 常量，并检查 `window.store` / `quantum.ipc` 接口是否变化（改完同步 `docs/spec.md`）。
+4. `test/lab` 里的探针按需提升为运行本体 —— 先确认真的会反复用，再动手。
 
 ## 工具清单
 
@@ -30,6 +32,7 @@
 | Node.js | v24.14.1 | `C:\Program Files\nodejs\node.exe` | 跑 `cdp-*.js` | 可用（需 ≥ 22：内置 fetch / WebSocket） |
 | 夸克网盘客户端 | 6.6.7.727 | `D:\Tools\QuarkCloudDrive\quark_cloud_drive.exe` | 被驱动目标 | 2026-10-19 实测：Session 8 可运行 + CDP 可用 |
 | Chromium DevTools | 随客户端 | `127.0.0.1:9222` | CDP 通道 | 客户端带 `--remote-debugging-port=9222` 启动时可用 |
+| REA CLI | 6.4.0 | `C:\Users\79388\AppData\Roaming\npm\rea` | JS / Electron 静态分析 | 可用（无 Ghidra / IDA provider；MCP 桥本会话不可用） |
 
 ## 环境 / 版本台账
 
@@ -54,3 +57,5 @@
 - `README.md` 里「客户端只在 session 4」是 2026-09-18 的事实；2026-10-19 重验为 agent 会话（Session 8），以本页与 `docs/spec.md` 为准。
 - 客户端窗口可能恢复到屏幕外坐标（实测 `(-25600,-25600)`）：`status` 仍报 `visible=True`，但点击会落空；先 `cmd\quarkctl.cmd move --hwnd <hwnd> --x 100 --y 100` 挪回，或手动拖回。
 - 从 agent 进程直接 spawn 的客户端会随该次调用结束被回收；要持久运行，用 WMI `Win32_Process.Create` 启动（2026-10-19 重验用的方法）。
+- 动作栏按钮仍点不动；但下载已改走 `cdp-bridge.js`，不需要点它。
+- 部分 IPC 方法（转发到其他窗口的）会一直不返回：`call` / `dispatch` 已内置超时，超时不要重试同一方法。

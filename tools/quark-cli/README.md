@@ -10,6 +10,7 @@
 |---|---|---|---|
 | **CDP（首选）** | 客户端的**网页层**：主窗口 `index.html`、分享对话框 `share-link-window`、设置窗、收银台 | 客户端以 `--remote-debugging-port=9222` 启动后，用 `cdp-ops.js` 读 DOM、勾选、点按钮；点击用 **`Input.dispatchMouseEvent`（真实输入事件）**，不是 `element.click()` | ✅ 已成 CLI |
 | **窗口消息/真鼠标（备选）** | **原生层**：窗口、保存目录对话框「选择文件」、Flutter 播放器 | `quarkctl.py` 的 `windows` / `clickwin` / `click` / `picker`；**坐标必须是"窗口客户区坐标"**（`client_origin` 不等于 (0,0) 时尤其注意） | ✅ 已成 CLI |
+| **渲染层内部调用（2026-10-19 新增）** | 页面内部：Redux store / IPC / React handler | `cdp-bridge.js` 通过 CDP `Runtime.evaluate` 直接调；**不发输入事件、不需要焦点** | ✅ 下载已实测 |
 
 > **踩坑记录（两条最贵的）**
 > 1. **坐标语义搞错**：`clickwin --x/--y` 是**客户区坐标**。分享窗 `rect=(190,66,1090,686)`、保存按钮 DOM 在 `client (777,568,103x32)` ⇒ 应传 **client (829,584)**，而不是屏幕 (1019,650) 或别的估计值。修正后一击命中。
@@ -31,7 +32,27 @@ node cdp-ops.js main-list --filter 夸克网盘免费  # 在转存内容里找�
 node cdp-ops.js main-click-button --text 下载   # 点工具栏按钮（按文字定位，不靠坐标）
 ```
 
-辅助脚本：`cdp-drive.js`（`list/frames/dom/text/click/eval`）、`cdp-ax-click.js`（按**无障碍名**定位并派发真实鼠标事件，支持 `dbl` 双击）、`cdp-eval-file.js`（把 JS 文件注入页面执行，避免 shell 转义把 `\s` 之类吃掉）、`cdp-search-share.js`（在分享页搜索框输入并转储结果，`cmd/e2e-share-pdf.cmd` 依赖它）。
+辅助脚本：`cdp-drive.js`（`list/frames/dom/text/click/eval`）、`cdp-ax-click.js`（按**无障碍名**定位并派发真实鼠标事件，支持 `dbl` 双击）、`cdp-eval-file.js`（把 JS 文件注入页面执行，避免 shell 转义把 `\s` 之类吃掉）、`cdp-search-share.js`（在分享页搜索框输入并转储结果，`cmd/e2e-share-pdf.cmd` 依赖它）、`cdp-bridge.js`（**无鼠标 / 无焦点接管**：直接调 Redux store、IPC 与 React handler，见下节）。
+
+## 无鼠标接管（2026-10-19，推荐）
+
+合成输入到不了动作栏，但渲染层暴露了两条内部通路：`window.store`（Redux，全部 model / action）与 `window.quantum.ipc`（`IPC_CLOUDDRIVE_BRIDGE`）。`cdp-bridge.js` 直接调用它们，**不点鼠标、不需要焦点**：
+
+```bash
+node cdp-bridge.js state                                      # 登录态 / 当前目录 / 下载任务计数
+node cdp-bridge.js files --filter pdf                         # 当前目录条目（fid / name / size）
+node cdp-bridge.js download --name "夸克网盘使用指南.pdf" --save-path D:\tmp\dl --wait 60
+node cdp-bridge.js dispatch --model downloadTask --action createNormalTasks --args '[...]'
+node cdp-bridge.js react-click --text 文件                     # 直接调 React onClick（不发 Input 事件）
+node cdp-bridge.js call --method <IPC method> --args '[...]'   # 通用 IPC 调用（带超时）
+```
+
+实测（2026-10-19，客户端窗口在屏幕外 `(-25600,-25600)`、`hasFocus=false`）：
+
+- `夸克网盘使用指南.pdf`：1,028,784 字节落盘；
+- `夸克网盘使用指南.jpg`：1,048,183 字节落盘。
+
+内部链路：`store.dispatch.downloadTask.create({savePath, infos, source})` → `createNormalTasks` → `downloadManager.shipTask({fid, name, dirFid, size, path, nodeType})`。完整事实见 [`docs/spec.md`](docs/spec.md)，操作见 [`docs/operations.md`](docs/operations.md)。
 
 ## 端到端配方（分享链接 → 只要其中一个 PDF）
 
@@ -178,7 +199,9 @@ node cdp-ops.js window-state                         # 查 visibilityState / has
 
 ## 结论与下一步
 
-结论：**卡在"按下动作栏按钮"这一步**——不是账号权益（VIP 弹窗只属于"在线解压"那条产品线，点「下载」时不出现），也不是遮挡或黑屏（两者都已排除后仍无效）。
+结论（2026-09-18）：**卡在"按下动作栏按钮"这一步**——不是账号权益（VIP 弹窗只属于"在线解压"那条产品线，点「下载」时不出现），也不是遮挡或黑屏（两者都已排除后仍无效）。
+
+> **2026-10-19 更新（已绕过）**：不再需要点动作栏按钮。`cdp-bridge.js download` 直接调用渲染层内部接口，实测把 2 个文件（PDF 1,028,784 B / JPG 1,048,183 B）落盘，客户端窗口在屏幕外、无焦点。动作栏按钮本身仍然点不动，但**不再阻塞下载**；下面三条"绕过指针合成"的旧计划保留为历史记录。
 
 下一步只剩"绕过指针合成"这一条路：
 
@@ -192,3 +215,4 @@ node cdp-ops.js window-state                         # 查 visibilityState / has
 - [隔离会话的运行约束：客户端必须可注入、禁止 spawn 控制台子进程](../../.agents/notes/implemented/process/2026-09-18-rdpwrap-isolated-session-deployment.md)
 - [quark-cli 的设计取舍（原生层子命令 + CDP 通道）](../../.agents/notes/implemented/feature/2026-09-18-quark-client-cli-driver.md)
 - [项目文档规范的安装（AGENTS.md + docs/）](../../.agents/notes/implemented/process/2026-10-19-quark-cli-project-docs.md)
+- [无鼠标接管：cdp-bridge.js（REA 分析 + store/IPC 直调）](../../.agents/notes/implemented/feature/2026-10-19-quark-cdp-bridge-takeover.md)

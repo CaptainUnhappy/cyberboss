@@ -8,6 +8,9 @@
 | 操作 | 做法 | 注意 |
 |---|---|---|
 | 看客户端状态 | `cmd\quarkctl.cmd status` | 隔离栈已退场；客户端当前在哪个会话待重验，`client_pid=None` 先当作环境问题排查 |
+| **无鼠标下载（推荐）** | `node cdp-bridge.js download --name <关键字> --save-path <目录> --wait 60` | 直调 store，无鼠标 / 无焦点；窗口在屏幕外也能跑 |
+| 看客户端内部状态 | `node cdp-bridge.js state` | 登录态 / 当前目录 / 下载任务计数 |
+| 列当前目录文件 | `node cdp-bridge.js files --filter <关键字>` | 读 Redux state，只读 |
 | 看页面 target | `node cdp-ops.js list-targets` | 客户端需带 `--remote-debugging-port=9222` 启动 |
 | 读分享窗 | `node cdp-ops.js share-info` | 只显示**当前目录**的条目 |
 | 进入分享里的文件夹 | `node cdp-ops.js share-enter --name <文件夹名>` | 逐层进 |
@@ -52,6 +55,27 @@
 | `cdp-ax-click.js` | 按无障碍名（AX name）定位并派发真实鼠标事件，`click <name> [dbl]` |
 | `cdp-eval-file.js` | 把 JS 文件注入页面执行（避免 shell 转义吃掉 `\s` 之类） |
 | `cdp-search-share.js` | 在分享窗搜索框输入并转储结果（`cmd\e2e-share-pdf.cmd` 依赖） |
+| `cdp-bridge.js` | **无鼠标 / 无焦点接管**：读 store、跑 model action、调 IPC、直调 React handler |
+
+## 无鼠标接管（cdp-bridge.js，2026-10-19）
+
+渲染层是普通 Electron/Chromium 页面，暴露了 `window.store`（Redux）与 `window.quantum.ipc`。`cdp-bridge.js` 直接调它们，**不发输入事件、不需要前台窗口**：
+
+| 命令 | 作用 | 例 |
+|---|---|---|
+| `state` | 登录态 / 当前目录 / 任务计数 | `node cdp-bridge.js state` |
+| `files` | 当前目录条目（fid / name / size） | `node cdp-bridge.js files --filter pdf` |
+| `download` | 建下载任务并轮询落盘 | `node cdp-bridge.js download --name "指南.pdf" --save-path D:\tmp\dl --wait 60` |
+| `dispatch` | 通用 model action | `node cdp-bridge.js dispatch --model downloadTask --action createNormalTasks --args '[...]'` |
+| `call` | 通用 IPC 调用（带超时） | `node cdp-bridge.js call --method clouddrive.getRecentFiles --timeout-ms 3000` |
+| `react-click` | 直调元素的 React onClick / onMouseDown | `node cdp-bridge.js react-click --text 文件` |
+| `eval` | 任意页面内 JS | `node cdp-bridge.js eval --expr 'JSON.stringify(Object.keys(window.store.getState()))'` |
+
+全局参数：`--page <url/title 子串>`（默认 `index.html`）、`CDP_HOST` / `CDP_PORT`。
+
+内部链路（排查用）：`download` → `store.dispatch.downloadTask.create({savePath, infos, source})` → `createNormalTasks` → `downloadManager.shipTask({fid, name, dirFid, size, path, nodeType})`。
+
+实测判据：文件按预期字节数落盘即成功（2026-10-19：PDF 1,028,784 B、JPG 1,048,183 B），与窗口是否可见、是否有焦点无关。
 
 ## 端到端配方（分享链接 → 转存 → 下载）
 
@@ -69,7 +93,8 @@
 6) node cdp-ops.js main-open-saveas && node cdp-ops.js main-refresh
    node cdp-ops.js main-list --filter <关键字>
    cmd\quarkctl.cmd verify                       # 本地任务表 + 下载目录
-7) 下载：人工点动作栏「下载」后，用 cmd\quarkctl.cmd picker --dir <目录> 与 verify 接手
+7) 下载（无鼠标）：node cdp-bridge.js download --name <关键字> --save-path <目录> --wait 60
+   （旧路径 picker / verify 保留作兜底，不再需要人工点动作栏）
 ```
 
 一键脚本：`cmd\quark-share-save.cmd <share-url> [name-filter] [--enter <folder>] [--only]`；`cmd\e2e-share-pdf.cmd [share-url] [.pdf]`（后者依赖 `cdp-search-share.js`）。
@@ -85,6 +110,9 @@
 7. **保存成功后分享窗不一定关闭**：必须切到 `转存的内容` 并刷新，再按条目核验。
 8. **不要在隔离会话里 spawn 控制台子进程**（`tasklist` / `schtasks` / `cmd`）：worker 会 300 秒超时且用户桌面会弹终端；进程外用 `taskkill`，进程内用窗口枚举。
 9. **`click` / `clickwin` 是客户区坐标**：别拿屏幕坐标或截图缩放后的像素直接点。
+10. **REA CLI 的 `list-browser-targets` 只收 HTTP(S)**：Quark 页面是 `uccd://` 自定义 scheme，会被全部排除（`unsupported_url`）；枚举页面用 `cdp-ops.js list-targets` 或原始 CDP `/json`。
+11. **部分 IPC 方法会一直不返回**（转发到其他窗口、目标窗口没起）：`call` 与 `dispatch` 都带超时，超时不要重试同一方法；换 `dispatch` 走 store 内部链路更可靠。
+12. **`download` 只处理当前目录**：先 `files` 确认目标在 `allFiles.list` 里；跨目录要先在页面里导航（或用 `cdp-ops.js share-enter` / 主页面切目录），`savePath` 必须可写。
 
 ## 截图索引（不落库）
 

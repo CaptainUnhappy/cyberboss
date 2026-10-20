@@ -55,6 +55,19 @@
 | 带 URL 启动 | `quark_cloud_drive.exe --remote-debugging-port=9222 <share-url>` 直接打开「分享链接」对话框 | 2026-09-18 实测 |
 | 分享页搜索 | 可用，但**必须先置顶**；结果行显示完整路径（`文件夹名 / 文件名`） | 2026-09-18 实测 |
 
+### 渲染层内部接口（2026-10-19 实测）
+
+| 事实 | 值 | 证据 |
+|---|---|---|
+| 页面全局 | `window.store`（Redux store：`getState` / `dispatch`，主窗 40+ model）；`window.quantum`（Electron/Quantum bridge：`ipc` / `dialog` / `prefHelper` / `quarkDialog` 等）；`window.quark.quantum`（窗口 API） | CDP `Runtime.evaluate`；主窗与分享窗都有 `store` + `quantum` |
+| IPC 通路 | `window.quantum.ipc.consume("IPC_CLOUDDRIVE_BRIDGE").invoke({channel:"bridge", method, args})`；主进程对应 `quantum.ipc.produce(...)` | `dist/preloads/ai_page.js`、`dist/renderer/index.js`（模块 369013 / 28542） |
+| 下载链路 | `store.dispatch.downloadTask.create({savePath, infos, source, extraParams})` → `createNormalTasks` → `downloadManager.shipTask({fid, name, dirFid, size, path, nodeType})`；`infos[i]` 需 `fid` / `file_name` / `size` / `file`（文件为 true），`dir_fid` 取 `pdir_fid` | `dist/renderer/index.js`（downloadTask model）；2026-10-19 实测 |
+| 无输入下载 | 客户端窗口在屏幕外 `(-25600,-25600)`、`hasFocus=false` 时，`cdp-bridge.js download` 仍把 `夸克网盘使用指南.pdf`（1,028,784 B）与 `.jpg`（1,048,183 B）按原字节数落盘 | 2026-10-19 实测；`downloadTask.completeTasks` 6 → 8 |
+| 分享窗内部 | `window.store` 的 model 为 `app` / `user` / `preview` / `search` / `modal` / `multipleShare`；同样有 `quantum.ipc` | 2026-10-19 CDP 实测 |
+| React handler | 元素上的 `__reactProps$*` 保留 `onClick` / `onMouseDown`，可直接调用（传最小事件对象） | 2026-10-19 实测（`文件` 标签成功触发） |
+| 应用包结构 | `Resources\app.asar` 是**目录**（`dist/main` / `dist/preloads` / `dist/renderer` / `node_modules`）；真正的 ASAR 归档是 `Resources\app_asar.dll`（246,654,616 B，首部即 ASAR JSON） | 2026-10-19 文件系统实测 |
+| REA 分析 | REA CLI 6.4.0 可分析该 app 目录（12 个 JS 源，evidence `ev_4de46f94…`）；REA 的 CDP `list-browser-targets` 只收 HTTP(S)，`uccd://` 页面被列为 unsupported | 2026-10-19 本机实测；完整 JSON 在 `tmp/rea-quark-subset.json`（不入库） |
+
 ### 下载 / 保存成功基线（2026-09-18 同一晚）
 
 - 人工点「下载」之后整条链跑通：31 个 `.mp4` 落地，合计 `1,944,969,888` 字节（1,854.9 MiB），`partial=0`。
@@ -63,8 +76,8 @@
 
 ## 还没解决
 
-1. **主窗顶部动作栏（下载 / 分享 / 复制…）的合成输入**：真鼠标、窗口消息、`SendInput`、悬停、Tab 走焦、10 个候选快捷键、剪贴板下载、CDP 文字定位点击都没有成功记录；UIA 树里也没有动作栏元素（`--force-renderer-accessibility` 重启会弹「发生个人资料错误」并让页面空白）。→ 目前分工：**下载那一下由人点**，其余交给 CLI。
-2. **从 session 1 向 session 4 注入真实指针**（经 RDP 通道）：未验证，且该通道随隔离栈退场已不可用 —— 要在新环境自动化「下载」按钮，得另找注入路径。
+1. **主窗顶部动作栏（下载 / 分享 / 复制…）的合成输入**：真鼠标、窗口消息、`SendInput`、悬停、Tab 走焦、10 个候选快捷键、剪贴板下载、CDP 文字定位点击都没有成功记录；UIA 树里也没有动作栏元素。→ **下载已改走渲染层内部接口绕过按钮**（2026-10-19 实测）；按钮本身仍未打通，非下载类按钮操作未逐一验证。
+2. **上传 / 分享 / 批量操作**：`dispatch` 可以调任意 model action，但除下载外没有逐一实测；对应 action 名与 payload 需从 `window.store.dispatch` 现场枚举。
 3. **客户端改版后的 UI 常量重标**：行高 / 按钮坐标 / 对话框标题没有自动探测，只能实测后更新本文件。
 4. **账号状态波动**：2026-09-18 某次实测出现「账号涉嫌违规已被封禁」提示，同一账号晚些时候人工操作成功 —— 服务端权益 / 风控不在工具可控范围，遇到时先人工验证。
 5. **客户端从 agent 会话持久启动**：直接 `spawn` 的进程会随调用结束被回收；2026-10-19 用 WMI `Win32_Process.Create` 启动后跨调用存活。换启动方式（计划任务 / 手动双击）需重验，但不影响工具本身。
