@@ -13,7 +13,7 @@ node src/cdp-bridge.js launch            # 启动客户端 + --remote-debugging-
 node src/cdp-bridge.js doctor            # 自检：页面数 / 登录态 / 通知开关 / 客户端版本 / job 目录
 node src/cdp-bridge.js state             # 登录态 / 当前目录 / 下载任务计数
 node src/cdp-bridge.js files --filter pdf  # 当前目录条目（fid / name / size）
-node src/cdp-bridge.js download --name 大文件.mp4 --async     # 默认存到 <工具>/tmp/downloads
+node src/cdp-bridge.js download --name 大文件.mp4 --async     # 默认存到 <工具>/downloads
 node src/cdp-bridge.js wait --job <jobId> --timeout 3600
 node src/cdp-bridge.js notify-enable     # 首次：打开 Quark 自己的下载完成通知（默认关）
 ```
@@ -27,7 +27,7 @@ node src/cdp-bridge.js notify-enable     # 首次：打开 Quark 自己的下载
 | `targets` / `state` / `files` | 页面列表、登录态 / 目录 / 任务计数、当前目录条目 |
 | `launch [--url <share>] [--force]` | 启动客户端并等 CDP；`--force` 重启 |
 | `doctor` | 换机自检：Node / CDP / 页面 / 登录 / 通知开关 / 版本 |
-| `download --fid/--name [--save-path <目录>] [--async] [--detach-wait]` | 建下载任务；默认存 `<工具>/tmp/downloads`；异步模式立即返回 jobId |
+| `download --fid/--name [--save-path <目录>] [--async] [--detach-wait]` | 建下载任务；默认存 `<工具>/downloads`；异步模式立即返回 jobId |
 | `wait --job <id> [--timeout] [--out <file>]` | 等任务完成 + 抓 Quark 通知窗；退出码 0/1/2 |
 | `jobs` | 列出异步任务 |
 | `prefs` / `notify-enable` | 查看通知偏好 / 打开 Quark 通知权限 |
@@ -44,14 +44,14 @@ node src/cdp-bridge.js notify-enable     # 首次：打开 Quark 自己的下载
 
 `src/cdp-drive.js`（低层 CDP：`list/frames/dom/text/click/eval`）、`src/cdp-ax-click.js`（按无障碍名点击）、`src/cdp-eval-file.js`（注入 JS 文件）、`src/cdp-search-share.js`（分享页搜索）。
 
-> 下载默认落在 **`<工具>/tmp/downloads/`**，不需要也不建议让 agent 自己挑系统目录；要换位置显式传 `--save-path`，或设 `QUARK_DOWNLOAD_DIR`。
+> 下载默认落在 **`<工具>/downloads/`**，不需要也不建议让 agent 自己挑系统目录；要换位置显式传 `--save-path`，或设 `QUARK_DOWNLOAD_DIR`。
 
 ## 异步下载 + 后台提醒（推荐大文件）
 
 建任务和等完成拆开，agent 在下载期间可以继续做别的事：
 
 ```bash
-node src/cdp-bridge.js download --name 大文件.mp4 --async     # 默认存到 <工具>/tmp/downloads
+node src/cdp-bridge.js download --name 大文件.mp4 --async     # 默认存到 <工具>/downloads
 # 用当前 agent 自己的后台任务能力跑：
 node src/cdp-bridge.js wait --job <jobId> --timeout 3600
 # 或只有普通 shell：
@@ -81,7 +81,7 @@ node src/cdp-ops.js main-list --filter <关键字>     # 成功判据：转存�
 
 - 复制整个 `tools/quark-cli/` 即可；零 npm/pip 依赖，Node ≥ 22。
 - 客户端需同一版本并已登录（本机验证 `6.6.7.727`）；`node src/cdp-bridge.js launch` 会自动带调试端口启动。
-- 配置（环境变量，都有默认值）：`QUARK_CLIENT_EXE`（客户端 exe）、`QUARK_DOWNLOAD_DIR`（下载目录，默认 `<工具>/tmp/downloads`）、`QUARK_JOB_DIR`（任务目录，默认 `<工具>/tmp/quark-jobs`）、`CDP_HOST` / `CDP_PORT`（默认 `127.0.0.1:9222`）。
+- 配置（环境变量，都有默认值）：`QUARK_CLIENT_EXE`（客户端 exe）、`QUARK_DOWNLOAD_DIR`（下载目录，默认 `<工具>/downloads`）、`QUARK_JOB_DIR`（任务目录，默认 `<工具>/tmp/quark-jobs`）、`CDP_HOST` / `CDP_PORT`（默认 `127.0.0.1:9222`）。
 - 换机先跑 `node src/cdp-bridge.js doctor`；缺什么它会直接报。
 
 ## 注意 / 踩坑

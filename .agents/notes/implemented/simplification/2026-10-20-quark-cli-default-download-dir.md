@@ -12,11 +12,11 @@ Status: implemented
 
 ## Decision
 
-**`download` 的 `--save-path` 改为可选，默认落在 `<工具>/tmp/downloads`；仍可用 `--save-path` 单次覆盖，或用 `QUARK_DOWNLOAD_DIR` 改默认。**
+**`download` 的 `--save-path` 改为可选，默认落在 `<工具>/downloads`；仍可用 `--save-path` 单次覆盖，或用 `QUARK_DOWNLOAD_DIR` 改默认。**
 
 实现：
 
-1. `src/cdp-bridge.js` 增加 `DEFAULT_SAVE_DIR = QUARK_DOWNLOAD_DIR || <工具>/tmp/downloads`；`download` 缺省时用它并 `mkdir -p`。
+1. `src/cdp-bridge.js` 增加 `DEFAULT_SAVE_DIR = QUARK_DOWNLOAD_DIR || <工具>/downloads`；`download` 缺省时用它并 `mkdir -p`。
 2. job / 日志目录仍在 `<工具>/tmp/quark-jobs`；两者都在工具 `tmp/` 下（根 .gitignore 的 `tmp/` 规则覆盖）。
 3. 文档（README / AGENTS / operations / spec）同步：默认落点、覆盖方式、agent 不要往仓库根或用户目录写。
 4. 清理本轮测试产生的下载（`tmp/quark-bridge-dl*`）、job（`tmp/quark-jobs`）、REA 分析临时文件、仓库外便携测试副本与探针脚本，避免把测试垃圾留在机器上。

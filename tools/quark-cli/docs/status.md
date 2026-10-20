@@ -11,7 +11,7 @@
 - 2026-10-19：用 REA CLI 分析客户端 JS（evidence `ev_4de46f94…`）；新增 `src/cdp-bridge.js`，无鼠标 / 无焦点下载 PDF 1,028,784 B、JPG 1,048,183 B。
 - 2026-10-19：异步模式 `download --async` + `wait` + `notify-enable`；47 MB mp4 后台等待 66.8 秒，通知窗文本完整。
 - 2026-10-19：便携化：`QUARK_*` 环境变量、自包含 job 目录、`doctor`、`--detach-wait`（WMI）；仓库外拷贝目录实测可用。
-- 2026-10-20：默认下载目录收敛到 `<工具>/tmp/downloads`（`QUARK_DOWNLOAD_DIR` 可覆盖）；清理了本轮测试下载与 REA 临时文件。
+- 2026-10-20：默认下载目录收敛到 `<工具>/downloads`（`QUARK_DOWNLOAD_DIR` 可覆盖）；清理了本轮测试下载与 REA 临时文件。
 - 2026-10-20：目录收敛：6 个运行脚本移入 `src/`，根目录只剩 `AGENTS.md` / `README.md` + 目录；`node src/cdp-bridge.js ...` 为新的调用路径。
 - 2026-10-19：Node-only 闭环 `launch`（WMI 启动 + CDP 等待）；**删除 `quarkctl.py` / `cmd\quarkctl.cmd`，移除 Python + ctypes 依赖**。
 

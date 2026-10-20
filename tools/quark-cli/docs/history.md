@@ -2,7 +2,7 @@
 
 一行一次会话，新的在最上面。**只读前 10 行**。
 
-- 2026-10-20 · 下载落点：默认目录改为 `<工具>/tmp/downloads`（`QUARK_DOWNLOAD_DIR` 覆盖），清理测试下载 / job / REA 临时文件。
+- 2026-10-20 · 下载落点：默认目录改为 `<工具>/downloads`（`QUARK_DOWNLOAD_DIR` 覆盖），清理测试下载 / job / REA 临时文件。
 - 2026-10-20 · 目录收敛：`cdp-*.js` 全部移入 `src/`；根目录只保留文档与目录，命令路径改为 `node src/cdp-bridge.js ...`；cmd 脚本同步。
 - 2026-10-19 · 精简：删除 `quarkctl.py`（Python + ctypes 原生层）与 `cmd\quarkctl.cmd`；`e2e-share-pdf.cmd` 改 Node-only；项目只依赖 Node ≥ 22。
 - 2026-10-19 · Node-only 闭环：`launch`（WMI 启动 + CDP 等待）加入 `cdp-bridge.js`；只用 Node 即可启动 / 状态 / 下载 / 异步等待 / 通知。

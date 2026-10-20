@@ -30,13 +30,13 @@ quark-cli/
 ├─ AGENTS.md                       规则 + 地图
 ├─ README.md                       人读的完整记录（背景 / 用法 / 历史）
 ├─ src/                            运行本体（cdp-bridge.js / cdp-ops.js / cdp-*.js）
+├─ downloads/                      默认下载落点（运行时生成，gitignore）
 ├─ cmd/                            固定入口启动器（.cmd，只用 Node）
 ├─ docs/                           spec / operations / status / history
 └─ test/
    ├─ scripts/                     一次性 CDP 驱动脚本（早期实验）
    └─ lab/                         注入页面的 JS 探针（配合 src/cdp-eval-file.js）
 ```
-
 1. **根目录只放 AGENTS.md / README.md + 目录。** 运行本体进 `src/`，规则进本文件，事实进 `docs/`，一次性脚本进 `test/`。
 2. `cmd/` 只放固定入口启动器；新入口先想能不能并入现有子命令，不能才加 `.cmd`。
 3. 一次性实验进 `test/scripts/`（Node 脚本）或 `test/lab/`（页面内 JS 片段）；确认长期有用再提升到 `src/`。
@@ -47,7 +47,7 @@ quark-cli/
 
 1. **控制通路优先级**：① `src/cdp-bridge.js` 直调 store / IPC / React handler（下载已实测无需鼠标、无需焦点）；② CDP 输入事件（`src/cdp-ops.js`）用于确实需要指针的页面操作。原生点击 / 焦点兜底已随 Python 一起删除。
 2. **CDP 输入前置顶**：搜索 / 勾选 / 快捷键前先 `node src/cdp-ops.js bring-front`；`hasFocus=false` 时输入会被吞。
-3. **下载落点与判据**：默认落到 `<工具>/tmp/downloads`（不要写到仓库根 / 用户目录；要换显式 `--save-path`）；成功 = 任务 `status=FINISH` 且文件字节数匹配。保存成功 = `转存的内容` 刷新后出现条目。
+3. **下载落点与判据**：默认落到 `<工具>/downloads`（不要写到仓库根 / 用户目录；要换显式 `--save-path`）；成功 = 任务 `status=FINISH` 且文件字节数匹配。保存成功 = `转存的内容` 刷新后出现条目。
 4. **长任务走异步**：`download --async` + 后台 `wait`（进程退出即完成 / 提醒），不要让 agent 前台阻塞轮询。
 5. **通知**：Quark 的完成通知默认关，先 `notify-enable`；`wait` 抓通知窗文本，抓不到仍按任务状态收尾。
 6. **失败要归因**：新增 / 修改子命令必须打印状态行；job 文件保留 `state` / `file` / `notification` 证据，不要静默失败。

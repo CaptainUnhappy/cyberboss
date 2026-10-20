@@ -18,7 +18,7 @@
 | 用户数据目录 | `%LOCALAPPDATA%\QuarkCloudDrive\User Data` | 2026-09-18 实测 |
 | 任务表 | `<User Data>\persistence\<profile>\download.db`（SQLite，表 `download_task`） | 2026-09-18 实测 |
 | 客户端下载目录（默认） | `%USERPROFILE%\Downloads` | 2026-09-18 实测 |
-| 工具默认下载目录 | `<工具>/tmp/downloads`（`QUARK_DOWNLOAD_DIR` 可覆盖；`--save-path` 单次覆盖） | 2026-10-20 实现 |
+| 工具默认下载目录 | `<工具>/downloads`（`QUARK_DOWNLOAD_DIR` 可覆盖；`--save-path` 单次覆盖） | 2026-10-20 实现 |
 | 便携配置 | `QUARK_CLIENT_EXE` / `QUARK_DOWNLOAD_DIR` / `QUARK_JOB_DIR` / `CDP_HOST` / `CDP_PORT`；Node ≥ 22，零 npm 依赖 | 2026-10-20 |
 
 **运行会话（按日期读）**
