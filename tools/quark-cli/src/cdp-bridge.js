@@ -22,6 +22,7 @@
  *   targets                                   list CDP page targets
  *   state                                     login + folder + task summary
  *   files [--filter <substr>] [--limit N]      list current folder entries (fid/name/size)
+ *   search --name <keyword> [--limit <n>] [--saveas]
  *   download --fid <fid> | --name <substr>
  *            [--save-path <dir>] [--source <s>] [--wait <seconds>] [--async]
  *            (default save dir: <tool>/downloads; QUARK_DOWNLOAD_DIR overrides)
@@ -246,18 +247,77 @@ async function cmdFiles() {
   const out = await s.eval(`(() => {
     const st = window.store.getState();
     const hash = location.hash || '';
-    const mode = hash.includes('/list/saveas') ? 'saveas' : 'folder';
+    const mode = hash.includes('/list/search') ? 'search' : (hash.includes('/list/saveas') ? 'saveas' : 'folder');
     const sf = st.saveFiles || {};
     const af = st.allFiles || {};
-    const list = (mode === 'saveas' ? sf.saveasList : af.list) || [];
+    const se = (st.file && st.file.search) || {};
+    const sr = st.searchResult || {};
+    let list;
+    if (mode === 'search') {
+      list = [];
+      for (const m of sr.searchAll || []) {
+        for (const x of m.list || []) if (x && x.file_name) list.push(Object.assign({}, x, { __searchType: m.searchType }));
+      }
+    } else {
+      list = (mode === 'saveas' ? sf.saveasList : af.list) || [];
+    }
     const f = ${S(filter)};
     const rows = list.filter((x) => x && x.file_name && (!f || String(x.file_name).includes(f))).slice(0, ${limit})
-      .map((x) => ({ fid: x.fid, name: x.file_name, size: x.size, dir: !!(x.dir || x.file_type === 0), type: x.file_type }));
-    const pathList = mode === 'saveas' ? ['转存的内容'] : (af.pathList || []).map((p) => p.text);
+      .map((x) => ({ fid: x.fid, name: x.file_name, size: x.size, dir: !!(x.dir || x.file_type === 0), type: x.__searchType || x.file_type, source: x.file_source || x.source || '' }));
+    const pathList = mode === 'saveas' ? ['转存的内容'] : (mode === 'search' ? ['搜索结果'] : (af.pathList || []).map((p) => p.text));
     return JSON.stringify({ mode, path: pathList, total: list.length, rows });
   })()`);
   s.close();
   return JSON.parse(out);
+}
+async function cmdSearch() {
+  const keyword = String(arg('name', arg('keyword', '')));
+  if (!keyword) throw new Error('search needs --name <keyword>');
+  const limit = Number(arg('limit', 50));
+  const type = String(arg('type', 'all'));
+  const saveasOnly = !!arg('saveas', false);
+  const { s } = await sessionFor(DEFAULT_PAGE);
+  const out = await s.eval(`(async () => {
+    const kw = ${S(String(keyword))};
+    const wantType = ${S(type)};
+    const prevHash = location.hash || '#/list/saveas';
+    location.hash = '#/list/search?&keyword=' + encodeURIComponent(kw) + '&searchType=all';
+    await new Promise((r) => setTimeout(r, 300));
+    let dispatchError = null;
+    try {
+      await window.store.dispatch.searchResult.search({ keyword: kw });
+    } catch (e) { dispatchError = e && (e.message || String(e)); }
+    const deadline = Date.now() + 12000;
+    let sr = window.store.getState().searchResult;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 500));
+      sr = window.store.getState().searchResult;
+      if (!sr.loading && ((sr.searchAll || []).length || sr.total)) break;
+    }
+    const modules = (sr.searchAll || []).filter((m) => wantType === 'all' || m.searchType === wantType).map((m) => ({
+      type: m.searchType,
+      total: m.total,
+      names: (m.list || []).filter((x) => x && x.file_name).map((x) => x.file_name).slice(0, 5)
+    }));
+    const rows = [];
+    for (const m of sr.searchAll || []) {
+      if (wantType !== 'all' && m.searchType !== wantType) continue;
+      for (const x of m.list || []) {
+        if (!x || !x.file_name) continue;
+        const src = [x.file_source, x.source, x.source_display].filter(Boolean).join(' ');
+        rows.push({ name: x.file_name, fid: x.fid, dir: !!(x.dir || x.file_type === 0), size: x.size || 0, type: m.searchType, pdir_fid: x.pdir_fid || '', source: src, saveas: /saveas|save_share/i.test(src) });
+      }
+    }
+    location.hash = prevHash;
+    return JSON.stringify({ ok: true, keyword: kw, loading: sr.loading, total: sr.total, modules, rows, dispatchError, restoredHash: prevHash });
+  })()`);
+  s.close();
+  const result = JSON.parse(out);
+  result.rows = (result.rows || []).filter((x) => !saveasOnly || x.saveas).slice(0, limit);
+  result.count = result.rows.length;
+  result.type = type;
+  result.saveasOnly = saveasOnly;
+  return result;
 }
 async function cmdDownload() {
   const fid = arg('fid', '');
@@ -275,14 +335,17 @@ async function cmdDownload() {
     const mode = hash.includes('/list/saveas') ? 'saveas' : 'folder';
     const sf = st.saveFiles || {};
     const af = st.allFiles || {};
+    const sr = st.searchResult || {};
     const primary = (mode === 'saveas' ? sf.saveasList : af.list) || [];
     const secondary = (mode === 'saveas' ? af.list : sf.saveasList) || [];
+    const searchLists = (sr.searchAll || []).map((m) => m.list || []);
     const fid = ${S(String(fid))};
     const name = ${S(String(name))};
     const findIn = (list) => fid ? list.find((x) => x && x.fid === fid) : list.find((x) => x && x.file_name && String(x.file_name).includes(name));
-    const f = findIn(primary) || findIn(secondary);
-    if (!f) return JSON.stringify({ ok: false, error: 'file not found in current list', mode, available: primary.concat(secondary).map((x) => x.file_name).slice(0, 40) });
-    const usedSource = primary.includes(f) ? mode : (mode === 'saveas' ? 'folder' : 'saveas');
+    let f = findIn(primary) || findIn(secondary);
+    if (!f) for (const list of searchLists) { f = findIn(list); if (f) break; }
+    if (!f) return JSON.stringify({ ok: false, error: 'file not found in current list / search results', mode, available: primary.concat(secondary).map((x) => x.file_name).slice(0, 40) });
+    const usedSource = primary.includes(f) ? mode : (secondary.includes(f) ? (mode === 'saveas' ? 'folder' : 'saveas') : 'search');
     const info = Object.assign({}, f, { dir_fid: f.pdir_fid, file: true });
     const before = window.store.getState().downloadTask;
     try {
@@ -795,7 +858,7 @@ async function cmdEval() {
 
 async function main() {
   const cmd = process.argv[2];
-  const commands = { targets: cmdTargets, state: cmdState, files: cmdFiles, download: cmdDownload, wait: cmdWait, jobs: cmdJobs, launch: cmdLaunch, restart: cmdLaunch, doctor: cmdDoctor, prefs: cmdPrefs, 'notify-enable': cmdNotifyEnable, dispatch: cmdDispatch, call: cmdCall, 'react-click': cmdReactClick, eval: cmdEval };
+  const commands = { targets: cmdTargets, state: cmdState, files: cmdFiles, search: cmdSearch, download: cmdDownload, wait: cmdWait, jobs: cmdJobs, launch: cmdLaunch, restart: cmdLaunch, doctor: cmdDoctor, prefs: cmdPrefs, 'notify-enable': cmdNotifyEnable, dispatch: cmdDispatch, call: cmdCall, 'react-click': cmdReactClick, eval: cmdEval };
   const fn = commands[cmd];
   if (!fn) {
     console.error('usage: cdp-bridge.js <' + Object.keys(commands).join('|') + '> [options]');

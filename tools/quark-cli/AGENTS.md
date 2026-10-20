@@ -9,7 +9,7 @@
 |---|---|---|
 | 了解项目、目录规则、领域硬规则 | 本文件 | 全文 |
 | 查事实：路径 / 端口 / 渲染层接口 / 通知 / 数据库 | `docs/spec.md` | 全文 |
-| 查操作：启动 / 下载 / 异步等待 / 文件夹浏览 / 分享转存 | `docs/operations.md` | 对应那节 |
+| 查操作：启动 / 下载 / 异步等待 / 搜索 / 文件夹浏览 / 分享转存 | `docs/operations.md` | 对应那节 |
 | 开工前看进度、环境台账、已知现象 | `docs/status.md` | 全文 |
 | 查某天改了什么、产物在哪 | `docs/history.md` | 前 10 行 |
 | 看完整背景与历史实验记录 | `README.md` | 只读对应节 |
@@ -20,7 +20,7 @@
 ## 1. 项目是什么
 
 - 驱动**夸克网盘桌面客户端**的 CLI：客户端没有 CLI / 本地 HTTP API / 可用的 URL 协议；本工具用 **CDP** 读页面，并直调渲染层内部（Redux store / IPC / React handler）——**不模拟鼠标、不抢焦点**。
-- 运行本体：`src/cdp-bridge.js`（主入口：启动 / 状态 / 下载 / 异步等待 / 通知 / 通用 dispatch+IPC）、`src/cdp-nav.js`（转存的内容 / 子文件夹浏览）与 `src/cdp-ops.js` 等页面脚本，Node ≥ 22，零 npm 依赖；启动器在 `cmd/`。
+- 运行本体：`src/cdp-bridge.js`（主入口：启动 / 状态 / 下载 / 异步等待 / 通知 / 通用 dispatch+IPC）、`src/cdp-nav.js`（转存的内容 / 子文件夹浏览）、`search`（全盘搜索）与 `src/cdp-ops.js` 等页面脚本，Node ≥ 22，零 npm 依赖；启动器在 `cmd/`。
 - **运行时只有 Node**：原生层 `quarkctl.py`（Python + ctypes）已于 2026-10-19 删除；别再引入 Python / ctypes。机器相关配置全走环境变量（`QUARK_CLIENT_EXE` / `QUARK_DOWNLOAD_DIR` / `QUARK_JOB_DIR` / `CDP_HOST` / `CDP_PORT`）；客户端 exe 默认自动发现；**代码里禁止写绝对路径**（工具会被整体移动）；换机先 `doctor`。
 
 ## 2. 目录约定（硬规则）

@@ -2,6 +2,7 @@
 
 一行一次会话，新的在最上面。**只读前 10 行**。
 
+- 2026-10-20 · 全盘搜索：`cdp-bridge.js search --name`（searchResult.search 分组输出，支持 --type/--saveas），搜索条目可直接下载；实测 MiniMax 40 项 / InfiniteTalk doc 2 项。
 - 2026-10-20 · 文件夹浏览：新增 `src/cdp-nav.js`（pwd/ls/cd/back/tree/find），用 hash 路由在「转存的内容」与 `#/list/all/<fid>` 之间切换；实测 `15.MIniMAX-H3视频生成` 12 个子文件夹、tree/find 列出内容与大小。
 - 2026-10-20 · 去掉硬编码路径：客户端 exe 自动发现（env → 运行进程 → App Paths → 常见目录）；`cmd\quark-share-save.cmd` 改走 `launch`，不再写死安装路径；docs 里机器路径改为相对/自动发现。
 - 2026-10-20 · 下载落点：默认目录改为 `<工具>/downloads`（`QUARK_DOWNLOAD_DIR` 覆盖），清理测试下载 / job / REA 临时文件。

@@ -17,6 +17,7 @@ node src/cdp-nav.js cd --root             # 回「转存的内容」根
 node src/cdp-nav.js ls --filter 关键字    # 列根目录 / 当前文件夹
 node src/cdp-nav.js cd --name 关键字      # 进入子文件夹
 node src/cdp-nav.js tree --depth 2        # 递归看子文件夹与内容
+node src/cdp-bridge.js search --name 关键字 # 全盘搜索（返回 dir/doc/other/package 分组）
 node src/cdp-bridge.js download --name 大文件.mp4 --async     # 默认存到 <工具>/downloads
 node src/cdp-bridge.js wait --job <jobId> --timeout 3600
 node src/cdp-bridge.js notify-enable     # 首次：打开 Quark 自己的下载完成通知（默认关）
@@ -29,6 +30,7 @@ node src/cdp-bridge.js notify-enable     # 首次：打开 Quark 自己的下载
 | 命令 | 作用 |
 |---|---|
 | `targets` / `state` / `files` | 页面列表、登录态 / 目录 / 任务计数、当前目录条目 |
+| `search --name <keyword> [--type dir\|doc\|other\|package] [--saveas] [--limit]` | 全盘搜索（Quark 搜索接口），返回分组 + 条目；`--saveas` 只看转存来源 |
 | `launch [--url <share>] [--force]` | 启动客户端并等 CDP；`--force` 重启 |
 | `doctor` | 换机自检：Node / CDP / 页面 / 登录 / 通知开关 / 版本 |
 | `download --fid/--name [--save-path <目录>] [--async] [--detach-wait]` | 建下载任务；默认存 `<工具>/downloads`；异步模式立即返回 jobId |
@@ -75,6 +77,16 @@ node src/cdp-nav.js pwd / back                      # 看当前路径 / 返回�
 ```
 
 实测（2026-10-20）：目标文件夹下 12 个子文件夹（`custom_nodes` / `diffusion_models` / `loras` / `text_encoders` 等）；`tree` 能列出 `diffusion_models` 里的 `.gguf` / `.safetensors` 及字节数；`find MiniMax` 返回多条文件名、路径与大小。
+
+## 搜索（全盘，不用逐层进文件夹）
+
+```bash
+node src/cdp-bridge.js search --name MiniMax --limit 10
+node src/cdp-bridge.js search --name InfiniteTalk --type doc
+node src/cdp-bridge.js search --name MiniMax --saveas        # 只看转存来源
+```
+
+实测（2026-10-20）：`MiniMax` 命中 40 项，按 `dir`(2) / `doc`(12) / `other`(24) / `package`(2) 分组；找到目标文件夹 fid 后可直接 `download --fid <fid>`（搜到的文件也能直接下载，实测 42,198 字节落盘）。搜索会临时切到搜索页路由，读完自动切回。
 
 ## 异步下载 + 后台提醒（推荐大文件）
 
@@ -126,6 +138,7 @@ node src/cdp-ops.js main-list --filter <关键字>     # 成功判据：转存�
 
 - `../../.agents/notes/implemented/feature/2026-10-19-quark-cdp-bridge-takeover.md` — 无鼠标接管 / 异步下载
 - `../../.agents/notes/implemented/feature/2026-10-20-quark-cli-folder-navigation.md` — 转存的内容 / 子文件夹浏览
+- `../../.agents/notes/implemented/feature/2026-10-20-quark-cli-search.md` — 全盘搜索
 - `../../.agents/notes/implemented/simplification/2026-10-19-quark-cli-drop-python-native-layer.md` — 删除 Python/ctypes 原生层
 - `../../.agents/notes/implemented/testing/2026-09-18-quark-share-download-in-isolated-session.md` — 分享链接历史验证
 

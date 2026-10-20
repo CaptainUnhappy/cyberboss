@@ -31,6 +31,23 @@
 | `jobs` / `prefs` / `notify-enable` | 任务、偏好、通知权限 |
 | `dispatch` / `call` / `react-click` / `eval` | 通用 Redux action / IPC / React handler / 页面 JS |
 
+## src/cdp-bridge.js search（全盘搜索）
+
+| 命令 | 作用 |
+|---|---|
+| `search --name <keyword> [--limit N]` | 全盘搜索；输出 total + 分组（dir/doc/other/package）+ 条目（fid/name/size/source） |
+| `search --name <keyword> --type dir\|doc\|other\|package` | 只看某一类结果 |
+| `search --name <keyword> --saveas` | 只看转存来源（`save_share`） |
+
+```bash
+node src/cdp-bridge.js search --name MiniMax --limit 10
+node src/cdp-bridge.js search --name InfiniteTalk --type doc
+node src/cdp-bridge.js search --name MiniMax --saveas
+node src/cdp-bridge.js download --fid <搜到的 fid>   # 搜索结果可直接下载
+```
+
+实测：`MiniMax` 40 项（dir 2 / doc 12 / other 24 / package 2）；搜索会临时切到 `#/list/search`，读完自动切回原路由。
+
 ## src/cdp-nav.js（文件夹浏览：转存的内容 / 子文件夹）
 
 | 命令 | 作用 |

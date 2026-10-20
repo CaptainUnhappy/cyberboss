@@ -47,6 +47,16 @@
 | 通知窗 | 独立页面 `modal-notification.html`，title `通知`；需 `permissionSwitch.notificationEnable` 与 `notificationSwitch.downloadEnable` 都为真 | 2026-10-19 实测 |
 | 无输入下载 | 窗口在屏幕外、`hasFocus=false` 时仍可按原字节数落盘 | 2026-10-19 实测 |
 
+### 搜索（2026-10-20 实测）
+
+| 事实 | 值 | 证据 |
+|---|---|---|
+| 搜索入口 | `window.store.dispatch.searchResult.search({keyword})`；结果在 `searchResult.searchAll[]`（每项 `searchType` = dir/doc/video/img/other/package 等 + `list` + `total`） | 2026-10-20 实测 |
+| 搜索路由 | `#/list/search?&keyword=<kw>&searchType=all`；搜索模型内部走 `searchGeneral` | 实测 |
+| 结果分组 | `MiniMax` → total 40：dir 2 / doc 12 / other 24 / package 2 | 2026-10-20 |
+| 转存来源标记 | 条目 `file_source` / `source` / `source_display` 含 `saveas` / `save_share` | 实测 |
+| 陷阱 | 页面停在旧搜索/卡住状态时可能返回 0；重载页面后再搜即可（`searchResult.loading` 卡 true 时同理） | 2026-10-20 实测 |
+
 ### 文件夹浏览（2026-10-20 实测）
 
 | 事实 | 值 | 证据 |
