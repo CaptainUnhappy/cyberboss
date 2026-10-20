@@ -16,6 +16,7 @@
 - 2026-10-19：建立文档规范（AGENTS.md + docs/ + test/ 归位，一次性脚本移入 test/）。
 - 2026-10-19：重验运行环境 —— 在 agent 会话（Windows Session 8）启动客户端 + CDP 9222；`status` 识别窗口，`list-targets` 返回 6 个页面（首页 / 分享链接 / 收银台 / PDF 预览等）。
 - 2026-10-19：用 REA CLI 分析客户端 JS（`app.asar` 目录，12 个源，evidence `ev_4de46f94…`）；新增 `cdp-bridge.js`，实测无鼠标 / 无焦点下载 PDF（1,028,784 B）与 JPG（1,048,183 B）成功。
+- 2026-10-19：便携化：全目录零 npm/pip 依赖；客户端 / 解释器 / 任务目录 / CDP 端点全部环境变量化（`QUARK_*`，兼容旧名）；`doctor` 自检；`--detach-wait` 用 WMI 起独立等待进程；整目录拷到仓库外实测 `doctor` / `state` / `quarkctl.cmd` 均可用。
 - 2026-10-19：新增异步模式 `download --async` + `wait`（后台进程轮询，不消耗 token）+ `jobs` / `prefs` / `notify-enable`；把 `wait` 挂成 agent 后台任务，完成即退出并带回 Quark 任务状态 / 通知。实测 47 MB mp4：后台 `wait` 66.8 秒退出、通知窗文本完整捕获，下载期间 agent 并行改文档。
 
 ## 下一步
@@ -42,8 +43,8 @@
 
 - 仓库根：`D:\Projects\cyberboss`；工具目录：`tools\quark-cli`。
 - 客户端 exe：`6.6.7.727`，14,082,608 字节，2026-04-30；SHA-256 `f0f1e1e6eb2fe0f5238b65795b90fa586ce3aefa4c5d611952472f50b54cb9cd`。**升级客户端后重记**（hash 变 = UI 常量可能要重标）。
-- 配置（环境变量）：`CYBERBOSS_QUARK_EXE`（客户端路径）、`CYBERBOSS_PYTHON`（解释器）、`CDP_HOST` / `CDP_PORT`（CDP 端点，默认 `127.0.0.1:9222`）。
-- 运行会话（2026-10-19 22:45 重验）：客户端可在 **agent 所在会话（Windows Session 8，Console）** 启动；带 `--remote-debugging-port=9222` 后 CDP 可用，`status` 识别 `client_pid` / `main_hwnd`。历史：2026-09-18 跑在 RDPWrap 隔离会话（session 4，用户 `cwinprobe`），该栈 2026-10-01 退场（[退场笔记](../../../.agents/notes/implemented/process/2026-10-01-retire-rdp-isolated-session-stack.md)）；2026-10-19 复核 `cwinprobe` 已禁用、`cwin*` 任务全部 Disabled、`ServiceDll` 已还原。
+- 配置（环境变量）：`QUARK_CLIENT_EXE`（客户端路径，旧名 `CYBERBOSS_QUARK_EXE`）、`QUARK_PYTHON`（解释器，旧名 `CYBERBOSS_PYTHON`）、`QUARK_JOB_DIR`（异步任务目录，默认 `<工具>/tmp/quark-jobs`）、`CDP_HOST` / `CDP_PORT`（CDP 端点，默认 `127.0.0.1:9222`）。
+- 运行会话（2026-10-19 22:45 重验）：客户端可在 **agent 所在会话（Windows Session 8，Console）** 启动；带 `--remote-debugging-port=9222` 后 CDP 可用，`status` 识别 `client_pid` / `main_hwnd`。历史：2026-09-18 跑在 RDPWrap 隔离会话（session 4，用户 `cwinprobe`），该栈 2026-10-01 退场（退场笔记：`../../../.agents/notes/implemented/process/2026-10-01-retire-rdp-isolated-session-stack.md`，仅 monorepo 内）；2026-10-19 复核 `cwinprobe` 已禁用、`cwin*` 任务全部 Disabled、`ServiceDll` 已还原。
 - 用户数据：`%LOCALAPPDATA%\QuarkCloudDrive\User Data`；默认下载目录：`%USERPROFILE%\Downloads`。
 - 本机 OS：Windows `10.0.26200.9457`（2026-10-19 记录）。
 

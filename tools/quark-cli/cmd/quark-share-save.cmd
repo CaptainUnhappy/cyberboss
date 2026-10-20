@@ -10,7 +10,8 @@ setlocal enabledelayedexpansion
 rem The client path is a per-machine fact: CYBERBOSS_QUARK_EXE wins, then the
 rem historical install location. It used to be a literal, which made this recipe
 rem unusable on any other machine and leaked one box's layout into the repo.
-set "EXE=%CYBERBOSS_QUARK_EXE%"
+set "EXE=%QUARK_CLIENT_EXE%"
+if not defined EXE set "EXE=%CYBERBOSS_QUARK_EXE%"
 if not defined EXE if exist "D:\Tools\QuarkCloudDrive\quark_cloud_drive.exe" set "EXE=D:\Tools\QuarkCloudDrive\quark_cloud_drive.exe"
 set OPS=%~dp0..\cdp-ops.js
 set URL=%~1

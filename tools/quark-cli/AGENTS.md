@@ -13,7 +13,7 @@
 | 开工前看进度、环境台账、已知现象 | `docs/status.md` | 全文 |
 | 查某天改了什么、产物在哪 | `docs/history.md` | 前 10 行 |
 | 看完整实验记录、分层边界、成功基线 | `README.md` | 只读对应节 |
-| 查设计依据与取舍（跨工具笔记） | `../../.agents/notes/` | 相关那篇 |
+| 查设计依据与取舍（跨工具笔记，仅 monorepo 内） | `../../.agents/notes/` | 相关那篇 |
 
 **改完东西要做两件事**：更新 `docs/status.md`，并在 `docs/history.md` 顶部加一行。没有别的记账处。
 
@@ -21,7 +21,7 @@
 
 - 驱动**夸克网盘桌面客户端**的 CLI：客户端没有 CLI / 本地 HTTP API / 可用的 URL 协议，只能驱动窗口；本工具分两层——`quarkctl.py`（Win32 原生层）与 `cdp-ops.js`（Chromium 网页层，CDP），每步打印机器可读状态行。
 - 运行本体：`quarkctl.py`（Python 3.11，纯 ctypes，零第三方依赖）、`cdp-ops.js` 及辅助脚本、`cdp-bridge.js`（无鼠标 / 无焦点：store + IPC + React handler 直调），Node ≥ 22 零依赖；启动器在 `cmd/`。
-- 不可替代、不能覆盖：`CYBERBOSS_QUARK_EXE` / `CYBERBOSS_PYTHON` 是每台机器的配置（不写死本机路径）；客户端 2026-09-18 曾只跑在隔离会话（session 4）；该隔离栈 2026-10-01 退场，2026-10-19 重验：可在 agent 会话（Windows Session 8）启动 + CDP 可用，用前先 `status` / `list-targets` 确认。
+- 不可替代、不能覆盖：客户端路径 / 解释器 / 任务目录 / CDP 端点都是 per-machine 配置（`QUARK_CLIENT_EXE` / `QUARK_PYTHON` / `QUARK_JOB_DIR` / `CDP_HOST` / `CDP_PORT`；旧名 `CYBERBOSS_*` 兼容）；客户端当前可在 agent 会话启动 + CDP 可用（2026-10-19 重验）；**换机器 / 升级客户端后用 `doctor` 先验**。工具零 npm/pip 依赖，整个目录可单独拷走给任何 agent 用。
 
 ## 2. 目录约定（硬规则）
 
@@ -56,4 +56,4 @@ quark-cli/
 
 - 一次性产物（截图、临时 JSON）放 `test/` 或系统临时目录，**不入库**；截图类文件用后即删。
 - 需要长期留存的成功基线写进 `README.md` 对应节，并在 `docs/history.md` 留一行，不新开副本。
-- 客户端 UI 常量（行高、按钮坐标、对话框标题）都是**实测值**；改它们时同步 `docs/spec.md` 并注明日期与证据。
+- 客户端 UI 常量都是**实测值**；改它们时同步 `docs/spec.md` 并注明日期与证据。便携底线：不新增 npm/pip 依赖，机器相关配置只走环境变量，文档不依赖 monorepo 私有路径（跨仓库笔记只作参考）。

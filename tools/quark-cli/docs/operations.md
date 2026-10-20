@@ -7,7 +7,8 @@
 
 | 操作 | 做法 | 注意 |
 |---|---|---|
-| 看客户端状态 | `cmd\quarkctl.cmd status` | 隔离栈已退场；客户端当前在哪个会话待重验，`client_pid=None` 先当作环境问题排查 |
+| 看客户端状态 | `cmd\quarkctl.cmd status` | 隔离栈已退场；`client_pid=None` 先当作环境问题排查 |
+| 换机器先自检 | `node cdp-bridge.js doctor` | 页面数 / 登录态 / 通知开关 / 客户端版本 |
 | **无鼠标下载（推荐）** | `node cdp-bridge.js download --name <关键字> --save-path <目录> --wait 60` | 直调 store，无鼠标 / 无焦点；窗口在屏幕外也能跑 |
 | 看客户端内部状态 | `node cdp-bridge.js state` | 登录态 / 当前目录 / 下载任务计数 |
 | 列当前目录文件 | `node cdp-bridge.js files --filter <关键字>` | 读 Redux state，只读 |
@@ -92,6 +93,29 @@ node cdp-bridge.js wait --job <jobId> --timeout 3600                          # 
 
 `download --async` 把任务写进 `tmp/quark-jobs/<jobId>.json`；`wait` 进程每 1 秒读一次 CDP（本地 IPC，不消耗 agent token），完成条件：Quark 任务进入 `completeTasks` 且 `status=FINISH`。完成前会给 Quark 自己的通知窗留 6 秒抓取窗口，结果里带 `notification`（含通知文本，取不到则为 null）。`wait` 结束时写回 job 文件并打印 JSON，因此可以当 agent 的后台任务用——退出即提醒。
 
+## 便携 / 任意 agent（2026-10-19）
+
+整个目录可单独拷到另一台 Windows 机器（同一份夸克客户端），无需 npm/pip：
+
+1. Node ≥ 22（`cdp-bridge.js` / `cdp-ops.js`）；原生层 `quarkctl.py` 另需 Python 3。
+2. 客户端已登录，并以 `--remote-debugging-port=9222` 启动。
+3. `node cdp-bridge.js doctor` → `ok:true`、页面数、登录态、通知开关、客户端版本。
+
+配置全部走环境变量（不写死路径）：
+
+| 变量 | 作用 | 兼容旧名 |
+|---|---|---|
+| `QUARK_CLIENT_EXE` | 客户端 exe | `CYBERBOSS_QUARK_EXE` |
+| `QUARK_PYTHON` | 跑 `quarkctl.py` 的 Python | `CYBERBOSS_PYTHON` |
+| `QUARK_JOB_DIR` | 异步任务目录（默认 `<工具>/tmp/quark-jobs`） | — |
+| `CDP_HOST` / `CDP_PORT` | CDP 端点 | — |
+
+任意 agent 的异步接法（不依赖 DSH）：
+
+- 有后台任务能力（Codex / Claude / DSH 等）：`download --async` 拿 jobId → 用该 agent 的后台命令跑 `wait --job <id>` → 进程退出即完成提醒 / 结果在 job 文件。
+- 只有普通 shell：`download --async --detach-wait`（Windows WMI 起独立进程，避开 agent 进程树回收）→ 之后读 `tmp/quark-jobs/<jobId>.json`。
+- 完成判据不依赖 harness：`wait` 退出码 0=成功 / 1=失败 / 2=超时，stdout 与 job 文件各一份 JSON。
+
 ## 端到端配方（分享链接 → 转存 → 下载）
 
 ```
@@ -117,7 +141,7 @@ node cdp-bridge.js wait --job <jobId> --timeout 3600                          # 
 ## 容易踩的点
 
 1. **运行会话的前提变了**：2026-09-18 客户端在 RDPWrap 隔离会话（session 4，用户 `cwinprobe`）；该栈 2026-10-01 已退场（2026-10-19 复核：账号禁用、任务全 Disabled、RDPWrap 注册已撤）。**用前先重验**客户端从哪个会话启动、CDP 是否可用；旧文档里"从 session 1 跑 `status` 报 `client_pid=None`"只在两会话并存时成立。
-2. **隔离会话里的 `python` 是 Microsoft Store 占位符**（2026-09-18 实测）：必须用真实解释器，`cmd\quarkctl.cmd` 已按 `CYBERBOSS_PYTHON` → miniconda → PATH 解析。
+2. **有些会话里的 `python` 是 Microsoft Store 占位符**（2026-09-18 实测）：必须用真实解释器，`cmd\quarkctl.cmd` 已按 `QUARK_PYTHON` → `CYBERBOSS_PYTHON` → miniconda → PATH 解析。
 3. **杀客户端只能用 `taskkill /im quark_cloud_drive.exe /f`**；从别的会话 `Stop-Process` 会静默失败（Access denied）。
 4. **输入前必须置顶两层**：OS 层 `quarkctl.py focus`、渲染层 `cdp-ops.js bring-front`。WeChat 常占前台，`hasFocus=false` 时搜索 / 输入会被吃掉。
 5. **遮挡会让点击"没反应"**：`windows` 里标 `COVER` 的窗口（如 WeFlow 全屏窗口）会吃掉落点；先把抢焦点的窗口 `move` 到屏幕外，不要关闭。

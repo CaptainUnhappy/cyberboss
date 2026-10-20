@@ -24,9 +24,11 @@
  *   files [--filter <substr>] [--limit N]      list current folder entries (fid/name/size)
  *   download --fid <fid> | --name <substr>
  *            --save-path <dir> [--source <s>] [--wait <seconds>] [--async]
- *   wait --job <jobId|file> [--timeout <seconds>] [--interval-ms N]
+ *            [--detach-wait] [--wait-timeout <seconds>]
+ *   wait --job <jobId|file> [--timeout <seconds>] [--interval-ms N] [--out <file>]
  *                                             wait for Quark's own finish signal (no CDP input)
  *   jobs                                      list async download jobs
+ *   doctor                                    self-check: node/CDP/pages/notification/job dir
  *   prefs                                     show notification / download preferences
  *   notify-enable                             enable Quark's own notification permission
  *   dispatch --model <name> --action <name> [--args <json-array>]
@@ -50,7 +52,7 @@ const path = require('node:path');
 const HOST = process.env.CDP_HOST || '127.0.0.1';
 const PORT = Number(process.env.CDP_PORT || 9222);
 const DEFAULT_PAGE = 'index.html';
-const JOB_DIR = process.env.QUARK_JOB_DIR || path.join(__dirname, '..', '..', 'tmp', 'quark-jobs');
+const JOB_DIR = process.env.QUARK_JOB_DIR || path.join(__dirname, 'tmp', 'quark-jobs');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function ensureJobDir() { fs.mkdirSync(JOB_DIR, { recursive: true }); }
@@ -261,7 +263,39 @@ async function cmdDownload() {
     };
     const file = path.join(JOB_DIR, jobId + '.json');
     writeJob(file, job);
-    return { ok: true, async: true, jobId, jobFile: file, fid: result.fid, name: result.name, size: result.size, savePath: String(savePath), taskId };
+    let detached = null;
+    if (arg('detach-wait', false)) {
+      const waitTimeout = String(arg('wait-timeout', 3600));
+      const log = path.join(JOB_DIR, jobId + '.log');
+      // WMI creates the process outside this agent's process tree, so it survives after the
+      // current command/turn ends (many agent harnesses reap descendants on exit). Fall back
+      // to a normal detached spawn when WMI is unavailable.
+      try {
+        const { execFileSync } = require('node:child_process');
+        const cmdline = `"${process.execPath}" "${__filename}" wait --job "${jobId}" --timeout ${waitTimeout} --out "${file}"`;
+        const ps = `Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='${cmdline.replace(/'/g, "''")}'} | ConvertTo-Json -Compress`;
+        const raw = execFileSync('powershell', ['-NoProfile', '-Command', ps], { encoding: 'utf8', timeout: 20000, windowsHide: true }).trim();
+        const created = JSON.parse(raw);
+        if (created.ReturnValue !== 0) throw new Error('WMI ReturnValue ' + created.ReturnValue);
+        detached = { pid: created.ProcessId, method: 'wmi', log };
+        job.waitPid = created.ProcessId;
+        job.waitMethod = 'wmi';
+        job.waitLog = log;
+      } catch (e) {
+        try {
+          const { spawn } = require('node:child_process');
+          const fd = fs.openSync(log, 'a');
+          const child = spawn(process.execPath, [__filename, 'wait', '--job', jobId, '--timeout', waitTimeout, '--out', file], { detached: true, stdio: ['ignore', fd, fd], windowsHide: true });
+          child.unref();
+          detached = { pid: child.pid, method: 'spawn', log, wmiError: e.message };
+          job.waitPid = child.pid;
+          job.waitMethod = 'spawn';
+          job.waitLog = log;
+        } catch (e2) { detached = { error: e2.message, wmiError: e.message }; }
+      }
+      writeJob(file, job);
+    }
+    return { ok: true, async: true, jobId, jobFile: file, fid: result.fid, name: result.name, size: result.size, savePath: String(savePath), taskId, detached };
   }
 
   // Poll the filesystem: completion = expected file exists with the expected byte size.
@@ -292,6 +326,34 @@ async function cmdJobs() {
     catch { return { file: f, state: 'unreadable' }; }
   });
   return { dir: JOB_DIR, jobs: rows };
+}
+
+async function cmdDoctor() {
+  const result = { node: process.version, cdp: null, pages: null, prefs: null, jobDir: JOB_DIR, ok: false };
+  try {
+    result.cdp = { endpoint: `${HOST}:${PORT}` };
+    const list = await targets();
+    const pages = list.filter((t) => t.type === 'page');
+    result.pages = { count: pages.length, titles: pages.map((t) => t.title || t.url) };
+    const { s } = await sessionFor(arg('page', DEFAULT_PAGE));
+    const raw = await s.eval(`(async () => {
+      const c = window.quantum.ipc.consume("IPC_CLOUDDRIVE_BRIDGE");
+      const to = (p) => Promise.race([p, new Promise((r) => setTimeout(() => r({ __timeout: true }), 5000))]);
+      const pref = await to(c.invoke({ channel: "bridge", method: "user.getUserPreference", args: [] }));
+      return JSON.stringify({
+        login: !!(window.store && window.store.getState().user && window.store.getState().user.isLogin),
+        notificationEnable: pref && !pref.__timeout && pref.permissionSwitch && pref.permissionSwitch.notificationEnable,
+        downloadEnable: pref && !pref.__timeout && pref.notificationSwitch && pref.notificationSwitch.downloadEnable,
+        version: navigator.userAgent.includes('QuarkPC/') ? navigator.userAgent.split('QuarkPC/')[1].split(' ')[0] : null
+      });
+    })()`);
+    s.close();
+    result.prefs = JSON.parse(raw);
+    result.ok = true;
+  } catch (e) {
+    result.error = e.message;
+  }
+  return result;
 }
 
 async function cmdPrefs() {
@@ -483,6 +545,8 @@ async function cmdWait() {
     job.state = finalState;
   }
   writeJob(file, job);
+  const outFile = arg('out', '');
+  if (outFile) fs.writeFileSync(String(outFile), JSON.stringify(job, null, 1));
   return job;
 }
 
@@ -593,7 +657,7 @@ async function cmdEval() {
 
 async function main() {
   const cmd = process.argv[2];
-  const commands = { targets: cmdTargets, state: cmdState, files: cmdFiles, download: cmdDownload, wait: cmdWait, jobs: cmdJobs, prefs: cmdPrefs, 'notify-enable': cmdNotifyEnable, dispatch: cmdDispatch, call: cmdCall, 'react-click': cmdReactClick, eval: cmdEval };
+  const commands = { targets: cmdTargets, state: cmdState, files: cmdFiles, download: cmdDownload, wait: cmdWait, jobs: cmdJobs, doctor: cmdDoctor, prefs: cmdPrefs, 'notify-enable': cmdNotifyEnable, dispatch: cmdDispatch, call: cmdCall, 'react-click': cmdReactClick, eval: cmdEval };
   const fn = commands[cmd];
   if (!fn) {
     console.error('usage: cdp-bridge.js <' + Object.keys(commands).join('|') + '> [options]');
@@ -601,7 +665,8 @@ async function main() {
   }
   const out = await fn();
   console.log(JSON.stringify(out, null, 1));
-  process.exit(0);
+  // Give libuv a moment to drain WebSocket close callbacks, then force-exit as a safety net.
+  setTimeout(() => process.exit(0), 300).unref();
 }
 
 main().catch((e) => { console.error('ERROR ' + e.message); process.exit(1); });

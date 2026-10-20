@@ -29,8 +29,18 @@
 **运行会话（状态变化，按日期读）**
 
 - **2026-09-18（当时事实）**：客户端跑在 RDPWrap 隔离会话 session 4（用户 `cwinprobe`）；从 session 1 跑 `status` 会报 `client_pid=None`（两个会话的窗口互不可见）。
-- **2026-10-19（复核）**：RDP 隔离栈已退场 —— `cwinprobe` 账号 Disabled（最后登录 2026-09-30）、`cwin*` 计划任务全部 Disabled、TermService 的 `ServiceDll` 已还原为 `C:\WINDOWS\System32\termsrv.dll`、客户端进程未运行、CDP 9222 未监听。→ 退场记录见 [2026-10-01-retire-rdp-isolated-session-stack](../../../.agents/notes/implemented/process/2026-10-01-retire-rdp-isolated-session-stack.md)。
+- **2026-10-19（复核）**：RDP 隔离栈已退场 —— `cwinprobe` 账号 Disabled（最后登录 2026-09-30）、`cwin*` 计划任务全部 Disabled、TermService 的 `ServiceDll` 已还原为 `C:\WINDOWS\System32\termsrv.dll`、客户端进程未运行、CDP 9222 未监听。→ 退场记录（仅 monorepo 内）：`../../../.agents/notes/implemented/process/2026-10-01-retire-rdp-isolated-session-stack.md`。
 - **2026-10-19 22:45（重验）**：从 agent 会话（Windows Session 8，Console）启动客户端 + `--remote-debugging-port=9222` 后，`status` 识别 `client_pid` / `main_hwnd`；`cdp-ops.js list-targets` 返回 6 个 page target（`index.html?name=main`、`share-link-window.html?name=shareLinkWindow`、收银台、PDF 预览等）。→ **CDP 在非隔离会话里可用；当前运行会话 = Session 8**。窗口首次恢复在屏幕外 `(-25600,-25600)`，输入前先挪回。
+
+### 便携配置（2026-10-19）
+
+| 事实 | 值 | 证据 |
+|---|---|---|
+| 客户端路径 | `QUARK_CLIENT_EXE` → 旧名 `CYBERBOSS_QUARK_EXE` → 历史默认 `D:\Tools\QuarkCloudDrive\quark_cloud_drive.exe` | quarkctl.py:122；2026-10-19 加通用名 |
+| 解释器 | `QUARK_PYTHON` → `CYBERBOSS_PYTHON` → 历史 miniconda → PATH | cmd\\quarkctl.cmd |
+| 异步任务目录 | `QUARK_JOB_DIR` → 默认 `<工具目录>/tmp/quark-jobs`（随目录拷走，自包含） | cdp-bridge.js |
+| CDP 端点 | `CDP_HOST` / `CDP_PORT`（默认 `127.0.0.1:9222`） | cdp-ops.js / cdp-bridge.js |
+| 运行依赖 | Node ≥ 22（内置 fetch/WebSocket）；原生层 Python 3（标准库）；零 npm / pip 依赖 | package.json / requirements 均不存在 |
 
 ### 窗口与输入（2026-09-18 实测）
 

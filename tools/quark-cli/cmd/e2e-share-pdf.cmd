@@ -9,7 +9,8 @@ rem and take the interpreter from the environment like quarkctl.cmd does.
 pushd "%~dp0.."
 set OPS=cdp-ops.js
 set REV=quarkctl.py
-set "PY=%CYBERBOSS_PYTHON%"
+set "PY=%QUARK_PYTHON%"
+if not defined PY set "PY=%CYBERBOSS_PYTHON%"
 if not defined PY if exist "D:\Tools\miniconda3\python.exe" set "PY=D:\Tools\miniconda3\python.exe"
 if not defined PY for /f "delims=" %%i in ('where python 2^>nul') do if not defined PY set "PY=%%i"
 set URL=%~1

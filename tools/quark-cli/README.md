@@ -109,7 +109,7 @@ D:\Projects\cyberboss\tools\quark-cli\cmd\quarkctl.cmd verify
 
 > **客户端只在 session 4 里存在**：从 session 1 跑 `status` 会诚实地报 `client_pid=None`（那是正常的，不是 bug——两个会话的窗口互不可见）。`windows` 在 session 1 里同样可用，能列出 ToDesk / Cua overlay 等遮挡窗口。
 >
-> **2026-10-19 复核（重要）**：RDP 隔离会话栈已于 2026-10-01 退场（[退场笔记](../../.agents/notes/implemented/process/2026-10-01-retire-rdp-isolated-session-stack.md)）。本机实测：`cwinprobe` 账号已禁用（最后登录 2026-09-30）、`cwin*` 计划任务全部 Disabled、TermService `ServiceDll` 已还原为 `termsrv.dll`、客户端进程未运行、9222 未监听。所以上一段是 2026-09-18 的事实，**当前客户端从哪个会话运行、CDP 是否仍可用，待重验** —— 换环境后先跑 `quarkctl.py status` 与 `node cdp-ops.js list-targets`。
+> **2026-10-19 复核（重要）**：RDP 隔离会话栈已于 2026-10-01 退场（退场笔记：`../../.agents/notes/implemented/process/2026-10-01-retire-rdp-isolated-session-stack.md`，仅 monorepo 内）。本机实测：`cwinprobe` 账号已禁用（最后登录 2026-09-30）、`cwin*` 计划任务全部 Disabled、TermService `ServiceDll` 已还原为 `termsrv.dll`、客户端进程未运行、9222 未监听。所以上一段是 2026-09-18 的事实，**当前客户端从哪个会话运行、CDP 是否仍可用，待重验** —— 换环境后先跑 `quarkctl.py status` 与 `node cdp-ops.js list-targets`（2026-10-19 22:45 已重验，见下）。
 >
 > **2026-10-19 22:45 重验（已回填）**：从当前 agent 会话（Windows Session 8）带 `--remote-debugging-port=9222` 启动成功，`status` 与 `list-targets` 均正常（6 个 page target，含首页 / 分享链接 / 收银台 / PDF 预览）；窗口首次恢复在屏幕外 `(-25600,-25600)`，输入前先挪回屏幕。
 >
@@ -230,10 +230,36 @@ node cdp-ops.js window-state                         # 查 visibilityState / has
 2. **真实指针输入**：人工点一次按钮，之后交给 `picker` / `verify`；或从 RDP 客户端所在会话（session 1）注入真实鼠标事件，让 RDP 通道把它送进 session 4。
 3. **彻底绕开客户端**：走网页版/后端接口下载（需要该账号的 cookie，客户端 cookie 加密，成本较高）。
 
-## 相关笔记
+## 便携性 / 其他 agent 与电脑（2026-10-19）
 
-- [分享链接的验证结论与三次复现记录](../../.agents/notes/implemented/testing/2026-09-18-quark-share-download-in-isolated-session.md)
-- [隔离会话的运行约束：客户端必须可注入、禁止 spawn 控制台子进程](../../.agents/notes/implemented/process/2026-09-18-rdpwrap-isolated-session-deployment.md)
-- [quark-cli 的设计取舍（原生层子命令 + CDP 通道）](../../.agents/notes/implemented/feature/2026-09-18-quark-client-cli-driver.md)
-- [项目文档规范的安装（AGENTS.md + docs/）](../../.agents/notes/implemented/process/2026-10-19-quark-cli-project-docs.md)
-- [无鼠标接管：cdp-bridge.js（REA 分析 + store/IPC 直调）](../../.agents/notes/implemented/feature/2026-10-19-quark-cdp-bridge-takeover.md)
+这个文件夹是**自包含**的：没有 npm / pip 依赖，也没有 DSH 专用接口。任何能执行 shell 命令的 agent（Codex / Claude / DSH / 自定义脚本）都能直接用。
+
+**换机器（同一份夸克客户端）**
+1. 复制整个 `tools/quark-cli/` 文件夹。
+2. 装 Node.js ≥ 22（`cdp-bridge.js` / `cdp-ops.js` 用内置 `fetch` / `WebSocket`）；原生层 `quarkctl.py` 另需 Python 3（只用标准库）。
+3. 确认夸克客户端路径、版本一致、账号已登录；用 `--remote-debugging-port=9222` 启动（或用 `quarkctl.py restart --debug-port 9222`）。
+4. 跑 `node cdp-bridge.js doctor`，应看到 `ok:true`、页面数、登录态、通知开关、客户端版本 `6.6.7.727`。
+
+**配置（环境变量，均有默认值）**
+
+| 变量 | 作用 | 旧名（兼容） |
+|---|---|---|
+| `QUARK_CLIENT_EXE` | 客户端 exe 路径 | `CYBERBOSS_QUARK_EXE` |
+| `QUARK_PYTHON` | 跑 `quarkctl.py` 的 Python | `CYBERBOSS_PYTHON` |
+| `QUARK_JOB_DIR` | 异步任务目录（默认 `<工具>/tmp/quark-jobs`） | — |
+| `CDP_HOST` / `CDP_PORT` | CDP 端点（默认 `127.0.0.1:9222`） | — |
+
+**任意 agent 的异步用法**
+- `download --async` 拿到 `jobId`，然后让该 agent 用**自己的后台任务能力**跑 `wait --job <id>`；进程退出即完成/提醒，结果在 `tmp/quark-jobs/<jobId>.json`。
+- 没有后台任务能力的 shell：加 `--detach-wait`（Windows 下用 WMI 起独立进程，避开 agent 的进程树回收），之后读同一 job 文件。
+
+**Agent 无关的完成信号**：`wait` 退出码 0=成功、1=失败、2=超时；stdout 一份 JSON；job 文件含 `state` / `file.bytes` / `notification`（Quark 自己的通知窗文本）。不依赖任何 harness。
+
+## 相关笔记（仅 cyberboss monorepo 内有效；单独分发时忽略）
+
+- `../../.agents/notes/implemented/testing/2026-09-18-quark-share-download-in-isolated-session.md` — 分享链接验证结论
+- `../../.agents/notes/implemented/process/2026-09-18-rdpwrap-isolated-session-deployment.md` — 隔离会话运行约束
+- `../../.agents/notes/implemented/feature/2026-09-18-quark-client-cli-driver.md` — quark-cli 设计取舍
+- `../../.agents/notes/implemented/process/2026-10-19-quark-cli-project-docs.md` — 项目文档规范安装
+- `../../.agents/notes/implemented/feature/2026-10-19-quark-cdp-bridge-takeover.md` — 无鼠标接管 / 异步下载
+

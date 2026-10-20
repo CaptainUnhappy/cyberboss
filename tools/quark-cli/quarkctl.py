@@ -119,7 +119,7 @@ MOUSEEVENTF_MOVE = 0x0001
 # Where the Quark desktop client is installed is a per-machine fact, so it is
 # configuration: CYBERBOSS_QUARK_EXE wins, and the historical location is only
 # the fallback. A committed literal here made `restart` unusable elsewhere.
-DEFAULT_CLIENT_EXE = os.environ.get("CYBERBOSS_QUARK_EXE") or r"D:\Tools\QuarkCloudDrive\quark_cloud_drive.exe"
+DEFAULT_CLIENT_EXE = os.environ.get("QUARK_CLIENT_EXE") or os.environ.get("CYBERBOSS_QUARK_EXE") or r"D:\Tools\QuarkCloudDrive\quark_cloud_drive.exe"
 
 
 # ---------------------------------------------------------------- logging
