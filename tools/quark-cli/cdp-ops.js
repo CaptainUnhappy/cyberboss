@@ -7,7 +7,7 @@
  *   - plain element.click() does NOT drive them; real input events do
  *     (Input.dispatchMouseEvent), which is what this script uses
  *   - window/coordinate based clicking also works once the dialog handle is
- *     known (see quarkctl.py), but CDP is preferred: no coordinates involved
+ *     known (see cdp-bridge.js launch/state), but CDP is preferred: no coordinates involved
  *
  * Commands:
  *   list-targets
@@ -430,7 +430,7 @@ async function cmdMainClickControl(text, skip) {
  * CDP input events reach the renderer regardless of OS focus, but the client's
  * in-page keyboard handling (search boxes / shortcuts) needs the page focused,
  * and a competing top-level window (WeChat, in practice) can own the OS
- * foreground and swallow input. Use `quarkctl.py focus` to raise the real window
+ * foreground and swallow input. Keep the page focused before keyboard-driven commands (cdp-ops.js bring-front)
  * before driving input; this command only reports the page-level focus state.
  */
 async function cmdWindowState() {
@@ -448,7 +448,7 @@ async function cmdWindowState() {
 async function cmdFocus(needle) {
   // Two-layer focus: ask the renderer to raise its own window (Page.bringToFront)
   // and then report the resulting focus state. Pair this with
-  // `quarkctl.py focus` (Win32 SetForegroundWindow) when a competing window owns
+  // `cdp-ops.js bring-front` when a competing window owns
   // the OS foreground.
   const s = await sessionFor(needle || MAIN);
   let bring = null;

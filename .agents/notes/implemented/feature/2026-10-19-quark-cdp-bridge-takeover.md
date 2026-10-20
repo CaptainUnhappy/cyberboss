@@ -98,3 +98,4 @@ REA 的使用（用户指定）：本会话的 REA MCP 桥不可用（任何 `mc
 - **代价**：接口是客户端内部实现（`window.store`、`quantum.ipc`、Redux model 名），客户端升级随时可能改；`cdp-bridge.js` 需要跟着实测重标。绕过 UI 也意味着跳过了页面层可能做的校验，使用时必须自己保证参数正确、只操作授权范围内的文件。
 - **未覆盖**：上传 / 分享 / 批量 / 删除等 model action 尚未逐一实测；部分转发型 IPC 会超时（已加超时，但原因未查清）；大文件、断点续传、磁盘不足等失败路径未验证；`react-click` 只能调 handler，不等价于完整用户手势（依赖 `isTrusted` 的流程不适用）。
 - **遗留**：客户端窗口当前被保存到屏幕外 `(-25600,-25600)`；需要 GUI 操作时先 `quarkctl.py move --hwnd <hwnd> --x 100 --y 100` 挪回。REA 的 Ghidra/IDA provider 未安装，原生层反编译仍缺位。
+- **2026-10-19 后续**：本笔记验证完成后，用户要求只依赖 Node，原生层 `quarkctl.py`（Python + ctypes）已删除；`cdp-bridge.js` 补了 `launch` 后成为完整 Node-only 入口。见 [simplification note](../simplification/2026-10-19-quark-cli-drop-python-native-layer.md)。

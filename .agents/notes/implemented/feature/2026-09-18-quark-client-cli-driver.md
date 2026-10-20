@@ -45,3 +45,4 @@ Status: implemented
 - **代价**：多了一个需要跟着客户端 UI 走的工具——行坐标（`--first-y 249`、行高 44）、工具栏按钮位置（`--dl-x/--dl-y`）、保存对话框标题（`选择文件`）都是**实测常量**，客户端改版就要重新标定；这些常量集中放在各子命令的默认参数里，并在 `README.md` 里注明来源。
 - **已知缺口**：**动作栏按钮仍按不动**——真鼠标、窗口消息、悬停、10 个候选快捷键（`probe-keys`）全部无反应，而同一套机制能驱动文件列表；因此 `download` 子命令当前会返回 `ok=False`，客户端的 `download.db` 始终零任务行。结论是"卡在按下按钮这一步"，**不是账号权益**（VIP 弹窗只属于在线解压那条产品线）。
 - **下一步**：`--force-renderer-accessibility` 重启客户端 + UIA `Invoke`（最可能打通）；或人工按一次后由 CLI 接手（`picker --dir` + `verify`）。
+- **2026-10-19 后续**：原生层 `quarkctl.py`（Python + ctypes）与 `cmd/quarkctl.cmd` 已删除，工具收敛为 Node-only；本笔记描述的 Python 侧不再存在，CDP 侧（`cdp-ops.js` / `cdp-bridge.js`）仍是当前实现。见 [simplification note](../simplification/2026-10-19-quark-cli-drop-python-native-layer.md)。
