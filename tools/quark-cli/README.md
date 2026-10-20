@@ -1,5 +1,7 @@
 # quarkctl — 夸克网盘客户端的命令行驱动
 
+> **文档入口**：规则与目录地图见 [`AGENTS.md`](AGENTS.md)；事实 / 操作 / 状态 / 历史见 [`docs/`](docs/)。本文件保留完整的实验记录与分层结论，是"为什么这样判定"的来源，不是日常操作入口。
+
 夸克桌面客户端**没有 CLI、没有本地 HTTP API、也没有"打开网盘路径"的 URL 协议**（它注册的处理器只会把分享链接丢进内置浏览器）。想自动化就只能驱动它的窗口。这个工具把这件事包成一条 CLI，并且**每一步都自证**（打印机器可读的状态行），所以失败时能直接看出是哪一层没生效。
 
 ## 已验证可用的两条驱动通道（2026-09-18）
@@ -29,7 +31,7 @@ node cdp-ops.js main-list --filter 夸克网盘免费  # 在转存内容里找�
 node cdp-ops.js main-click-button --text 下载   # 点工具栏按钮（按文字定位，不靠坐标）
 ```
 
-辅助脚本：`cdp-drive.js`（`list/frames/dom/text/click/eval/ax/axclick`）、`cdp-ax-click.js`（按**无障碍名**定位并派发真实鼠标事件，支持 `dbl` 双击）、`cdp-eval-file.js`（把 JS 文件注入页面执行，避免 shell 转义把 `\s` 之类吃掉）。
+辅助脚本：`cdp-drive.js`（`list/frames/dom/text/click/eval`）、`cdp-ax-click.js`（按**无障碍名**定位并派发真实鼠标事件，支持 `dbl` 双击）、`cdp-eval-file.js`（把 JS 文件注入页面执行，避免 shell 转义把 `\s` 之类吃掉）、`cdp-search-share.js`（在分享页搜索框输入并转储结果，`cmd/e2e-share-pdf.cmd` 依赖它）。
 
 ## 端到端配方（分享链接 → 只要其中一个 PDF）
 
@@ -65,6 +67,8 @@ D:\Projects\cyberboss\tools\quark-cli\cmd\quarkctl.cmd verify
 
 > **客户端只在 session 4 里存在**：从 session 1 跑 `status` 会诚实地报 `client_pid=None`（那是正常的，不是 bug——两个会话的窗口互不可见）。`windows` 在 session 1 里同样可用，能列出 ToDesk / Cua overlay 等遮挡窗口。
 >
+> **2026-10-19 复核（重要）**：RDP 隔离会话栈已于 2026-10-01 退场（[退场笔记](../../.agents/notes/implemented/process/2026-10-01-retire-rdp-isolated-session-stack.md)）。本机实测：`cwinprobe` 账号已禁用（最后登录 2026-09-30）、`cwin*` 计划任务全部 Disabled、TermService `ServiceDll` 已还原为 `termsrv.dll`、客户端进程未运行、9222 未监听。所以上一段是 2026-09-18 的事实，**当前客户端从哪个会话运行、CDP 是否仍可用，待重验** —— 换环境后先跑 `quarkctl.py status` 与 `node cdp-ops.js list-targets`。
+>
 > 客户端窗口的识别**按标题**（`夸克`/`网盘`/`分享链接`/`传输`/`备份`…），因为它的窗口类 `Chrome_WidgetWin_1` 与 Chrome/Edge/Electron 共用——只按类名匹配会抓错窗口（实测在 session 1 抓到过 Chrome）。
 
 直接从仓库跑（等价，不经过 .cmd）：
@@ -76,6 +80,8 @@ D:\Projects\cyberboss\tools\quark-cli\cmd\quarkctl.cmd verify
 > 隔离会话里的 `python` 是 Microsoft Store 的占位符，**必须**用上面的真实解释器；`cmd\quarkctl.cmd` 已经写死了这条路径。
 
 ### 子命令
+
+> 当前完整列表（19 个，含 2026-10-01 新增的 `focus` / `move` / `restart` / `cdp` / `desktop` 等）见 [`docs/operations.md`](docs/operations.md)。下表保留 2026-09-18 的 12 个，便于对照当时的实验记录。
 
 | 子命令 | 作用 |
 |---|---|
@@ -101,7 +107,7 @@ D:\Projects\cyberboss\tools\quark-cli\cmd\quarkctl.cmd verify
 | 保存对话框（`#32770`，标题「选择文件」） | ⚠️ 能弹出、能转储子控件；但"点确认按钮"无效，用剪贴板粘贴路径 + 回车可以关闭对话框 |
 | 客户端任务表 | ❌ 全程 `download.db` 零任务行（唯一一次变化是 SQLite 自己建 `sqlite_stat1/stat4` 统计表 + `DownloadManager` 启动检查点，**不是任务**） |
 
-## 已确认的分层边界（2026-09-18 同日人工对照实验）
+## 操作前置条件与实测修正（2026-09-18）
 
 ### 输入前必须前置目标窗口（本轮实测新增，最重要）
 
@@ -144,7 +150,9 @@ node cdp-ops.js window-state                         # 查 visibilityState / has
 | **分享对话框**里的勾选行 / `保存` 按钮 | ❌ 无反应（鼠标层+消息层+键盘层+无障碍全部试过） | ✅ **成功**（存储 2.10→3.20/10G，转存列表出现「最新」条目） |
 | 选中行后出现的**动作栏**（`下载/分享/复制…`） | ❌ 无反应（含对照组：同排的视图切换按钮也无反应） | ✅ **成功**（用户手动点 `下载` 时传输面板出现 350KB/s 下载，最终落地一个 91MB mp4） |
 
-结论：**这类"内容型"控件只认真实指针输入**；因此可用分工是——**需要按 `保存` / `下载` 的那一下由人点，其余（导航、选目录、验证落地）交给 CLI**。
+结论（2026-09-18 当时）：**这类"内容型"控件在 OS 合成输入下只认真实指针**；因此可用分工是——**需要按 `保存` / `下载` 的那一下由人点，其余（导航、选目录、验证落地）交给 CLI**。
+
+> **同日稍晚补记（以 CDP 通道为准）**：上表的"合成输入"指 OS 层（`SendInput` / `WM_*` / UIA）。CDP 的 `Input.dispatchMouseEvent` 是另一条通路：`cdp-ops.js` 的 `share-select` / `share-save` 就是用它点分享窗的勾选框与 `保存` 按钮（2026-09-18 固化为 CLI）。动作栏的「下载」至今没有一次由合成输入成功触发的记录。修正后的分工：**分享窗保存交给 CLI，下载那一下由人点**。
 
 ### 端到端成功记录（2026-09-18，同一晚）
 
@@ -178,5 +186,7 @@ node cdp-ops.js window-state                         # 查 visibilityState / has
 
 ## 相关笔记
 
-- `.agents/notes/implemented/testing/2026-09-18-quark-share-download-in-isolated-session.md`（分享链接的验证结论与三次复现记录）
-- `.agents/notes/implemented/process/2026-09-18-rdpwrap-isolated-session-deployment.md`（隔离会话的运行约束：客户端必须可注入、禁止 spawn 控制台子进程）
+- [分享链接的验证结论与三次复现记录](../../.agents/notes/implemented/testing/2026-09-18-quark-share-download-in-isolated-session.md)
+- [隔离会话的运行约束：客户端必须可注入、禁止 spawn 控制台子进程](../../.agents/notes/implemented/process/2026-09-18-rdpwrap-isolated-session-deployment.md)
+- [quark-cli 的设计取舍（原生层子命令 + CDP 通道）](../../.agents/notes/implemented/feature/2026-09-18-quark-client-cli-driver.md)
+- [项目文档规范的安装（AGENTS.md + docs/）](../../.agents/notes/implemented/process/2026-10-19-quark-cli-project-docs.md)
