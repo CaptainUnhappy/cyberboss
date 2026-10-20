@@ -13,13 +13,13 @@ rem unusable on any other machine and leaked one box's layout into the repo.
 set "EXE=%QUARK_CLIENT_EXE%"
 if not defined EXE set "EXE=%CYBERBOSS_QUARK_EXE%"
 if not defined EXE if exist "D:\Tools\QuarkCloudDrive\quark_cloud_drive.exe" set "EXE=D:\Tools\QuarkCloudDrive\quark_cloud_drive.exe"
-set OPS=%~dp0..\cdp-ops.js
+set OPS=%~dp0..\src\cdp-ops.js
 set URL=%~1
 set FILTER=%~2
 if "%FILTER%"=="" set FILTER=.pdf
 
 if not defined EXE (
-  echo quark-share-save: set CYBERBOSS_QUARK_EXE to quark_cloud_drive.exe
+  echo quark-share-save: set QUARK_CLIENT_EXE to quark_cloud_drive.exe
   exit /b 2
 )
 

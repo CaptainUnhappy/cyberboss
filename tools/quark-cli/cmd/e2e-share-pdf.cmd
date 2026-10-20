@@ -10,18 +10,18 @@ set FILTER=%~2
 if "%FILTER%"=="" set FILTER=.pdf
 
 echo === 0) (re)start client with the share url + CDP ===
-node cdp-bridge.js launch --force --url "%URL%"
-node cdp-bridge.js doctor
+node src\cdp-bridge.js launch --force --url "%URL%"
+node src\cdp-bridge.js doctor
 
 echo === 1) share contents (current folder) ===
-node cdp-ops.js share-info
+node src\cdp-ops.js share-info
 
 echo === 2) select and save ===
-node cdp-ops.js share-select --name "%FILTER%" --only
-node cdp-ops.js share-save
+node src\cdp-ops.js share-select --name "%FILTER%" --only
+node src\cdp-ops.js share-save
 
 echo === 3) verify inside the drive ===
-node cdp-ops.js main-open-saveas
-node cdp-ops.js main-refresh
-node cdp-ops.js main-list --filter "%FILTER%"
+node src\cdp-ops.js main-open-saveas
+node src\cdp-ops.js main-refresh
+node src\cdp-ops.js main-list --filter "%FILTER%"
 echo done.

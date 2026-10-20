@@ -30,9 +30,9 @@
 
 | 事实 | 值 | 证据 |
 |---|---|---|
-| 调试端口 | `9222`（`--remote-debugging-port=9222`；`CDP_PORT` 可覆盖） | cdp-ops.js / cdp-bridge.js |
+| 调试端口 | `9222`（`--remote-debugging-port=9222`；`CDP_PORT` 可覆盖） | src/cdp-ops.js / src/cdp-bridge.js |
 | 页面 target | 主窗 `index.html?name=main#/list/all`、分享窗 `share-link-window.html?name=shareLinkWindow`、收银台、PDF 预览等 | 2026-10-19 `targets` 实测 |
-| 点击实现 | `Input.dispatchMouseEvent`；`element.click()` 对 React 按钮无效 | cdp-ops.js；2026-09-18 |
+| 点击实现 | `Input.dispatchMouseEvent`；`element.click()` 对 React 按钮无效 | src/cdp-ops.js；2026-09-18 |
 | 带 URL 启动 | `launch --url <share>` 直接打开「分享链接」对话框 | 2026-10-19 |
 
 ### 渲染层内部接口（2026-10-19 实测）

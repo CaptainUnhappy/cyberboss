@@ -9,18 +9,18 @@
 ## 快速开始
 
 ```bash
-node cdp-bridge.js launch            # 启动客户端 + --remote-debugging-port=9222（WMI 独立进程；已在跑则复用）
-node cdp-bridge.js doctor            # 自检：页面数 / 登录态 / 通知开关 / 客户端版本 / job 目录
-node cdp-bridge.js state             # 登录态 / 当前目录 / 下载任务计数
-node cdp-bridge.js files --filter pdf  # 当前目录条目（fid / name / size）
-node cdp-bridge.js download --name 大文件.mp4 --save-path D:\tmp\dl --async
-node cdp-bridge.js wait --job <jobId> --timeout 3600
-node cdp-bridge.js notify-enable     # 首次：打开 Quark 自己的下载完成通知（默认关）
+node src/cdp-bridge.js launch            # 启动客户端 + --remote-debugging-port=9222（WMI 独立进程；已在跑则复用）
+node src/cdp-bridge.js doctor            # 自检：页面数 / 登录态 / 通知开关 / 客户端版本 / job 目录
+node src/cdp-bridge.js state             # 登录态 / 当前目录 / 下载任务计数
+node src/cdp-bridge.js files --filter pdf  # 当前目录条目（fid / name / size）
+node src/cdp-bridge.js download --name 大文件.mp4 --save-path D:\tmp\dl --async
+node src/cdp-bridge.js wait --job <jobId> --timeout 3600
+node src/cdp-bridge.js notify-enable     # 首次：打开 Quark 自己的下载完成通知（默认关）
 ```
 
 ## 命令
 
-### cdp-bridge.js（推荐入口）
+### src/cdp-bridge.js（推荐入口）
 
 | 命令 | 作用 |
 |---|---|
@@ -36,24 +36,24 @@ node cdp-bridge.js notify-enable     # 首次：打开 Quark 自己的下载完�
 | `react-click --text <label> [--event]` | 直调元素的 React handler（不发输入事件） |
 | `eval --expr/--file` | 任意页面内 JS |
 
-### cdp-ops.js（页面级 CDP 操作）
+### src/cdp-ops.js（页面级 CDP 操作）
 
 `list-targets` / `share-info` / `share-enter` / `share-select` / `share-save` / `main-open-saveas` / `main-list` / `main-refresh` / `main-select` / `main-select-item` / `main-click-control` / `main-click-button` / `main-filter` / `window-state` / `bring-front`。
 
 ### 辅助脚本
 
-`cdp-drive.js`（低层 CDP：`list/frames/dom/text/click/eval`）、`cdp-ax-click.js`（按无障碍名点击）、`cdp-eval-file.js`（注入 JS 文件）、`cdp-search-share.js`（分享页搜索）。
+`src/cdp-drive.js`（低层 CDP：`list/frames/dom/text/click/eval`）、`src/cdp-ax-click.js`（按无障碍名点击）、`src/cdp-eval-file.js`（注入 JS 文件）、`src/cdp-search-share.js`（分享页搜索）。
 
 ## 异步下载 + 后台提醒（推荐大文件）
 
 建任务和等完成拆开，agent 在下载期间可以继续做别的事：
 
 ```bash
-node cdp-bridge.js download --name 大文件.mp4 --save-path D:\tmp\dl --async
+node src/cdp-bridge.js download --name 大文件.mp4 --save-path D:\tmp\dl --async
 # 用当前 agent 自己的后台任务能力跑：
-node cdp-bridge.js wait --job <jobId> --timeout 3600
+node src/cdp-bridge.js wait --job <jobId> --timeout 3600
 # 或只有普通 shell：
-node cdp-bridge.js download --name 大文件.mp4 --save-path D:\tmp\dl --async --detach-wait
+node src/cdp-bridge.js download --name 大文件.mp4 --save-path D:\tmp\dl --async --detach-wait
 ```
 
 - job 文件：`tmp/quark-jobs/<jobId>.json`，含 `state` / `file.bytes` / `download.status` / `notification`（Quark 通知窗文本）
@@ -64,13 +64,13 @@ node cdp-bridge.js download --name 大文件.mp4 --save-path D:\tmp\dl --async -
 ## 分享链接 → 转存（Node-only）
 
 ```bash
-node cdp-bridge.js launch --force --url "<share-url>"
-node cdp-ops.js share-info                    # 当前目录条目
-node cdp-ops.js share-enter --name <文件夹>    # 逐层进入
-node cdp-ops.js share-select --name .pdf --only
-node cdp-ops.js share-save
-node cdp-ops.js main-open-saveas && node cdp-ops.js main-refresh
-node cdp-ops.js main-list --filter <关键字>     # 成功判据：转存列表出现条目
+node src/cdp-bridge.js launch --force --url "<share-url>"
+node src/cdp-ops.js share-info                    # 当前目录条目
+node src/cdp-ops.js share-enter --name <文件夹>    # 逐层进入
+node src/cdp-ops.js share-select --name .pdf --only
+node src/cdp-ops.js share-save
+node src/cdp-ops.js main-open-saveas && node src/cdp-ops.js main-refresh
+node src/cdp-ops.js main-list --filter <关键字>     # 成功判据：转存列表出现条目
 ```
 
 一键：`cmd\quark-share-save.cmd <share-url> [name-filter] [--enter <folder>] [--only]`；`cmd\e2e-share-pdf.cmd [share-url] [.pdf]`。
@@ -78,14 +78,14 @@ node cdp-ops.js main-list --filter <关键字>     # 成功判据：转存列表
 ## 便携 / 任意 agent / 另一台电脑
 
 - 复制整个 `tools/quark-cli/` 即可；零 npm/pip 依赖，Node ≥ 22。
-- 客户端需同一版本并已登录（本机验证 `6.6.7.727`）；`node cdp-bridge.js launch` 会自动带调试端口启动。
+- 客户端需同一版本并已登录（本机验证 `6.6.7.727`）；`node src/cdp-bridge.js launch` 会自动带调试端口启动。
 - 配置（环境变量，都有默认值）：`QUARK_CLIENT_EXE`（客户端 exe）、`QUARK_JOB_DIR`（任务目录，默认 `<工具>/tmp/quark-jobs`）、`CDP_HOST` / `CDP_PORT`（默认 `127.0.0.1:9222`）。
-- 换机先跑 `node cdp-bridge.js doctor`；缺什么它会直接报。
+- 换机先跑 `node src/cdp-bridge.js doctor`；缺什么它会直接报。
 
 ## 注意 / 踩坑
 
-1. Quark 页面是 `uccd://` 自定义 scheme：REA 等只收 HTTP(S) 的工具看不到它们，用 `cdp-bridge.js targets` 或 `cdp-ops.js list-targets`。
-2. 会输入/搜索的 CDP 操作前先 `cdp-ops.js bring-front`；页面 `hasFocus=false` 时输入会被吞。
+1. Quark 页面是 `uccd://` 自定义 scheme：REA 等只收 HTTP(S) 的工具看不到它们，用 `src/cdp-bridge.js targets` 或 `src/cdp-ops.js list-targets`。
+2. 会输入/搜索的 CDP 操作前先 `src/cdp-ops.js bring-front`；页面 `hasFocus=false` 时输入会被吞。
 3. `wait` 按 `taskId` 精确匹配，不能只按 fid/name——同名历史任务会造成误判（已踩过）。
 4. 通知窗只显示几秒；`wait` 抓不到时仍按任务状态收尾（`notification=null`）。
 5. `--detach-wait` 用 Windows WMI 起独立进程，避开 agent 对子进程树的回收；非 Windows 不适用（工具本身也只在 Windows 跑）。

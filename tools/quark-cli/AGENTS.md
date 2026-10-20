@@ -20,33 +20,33 @@
 ## 1. 项目是什么
 
 - 驱动**夸克网盘桌面客户端**的 CLI：客户端没有 CLI / 本地 HTTP API / 可用的 URL 协议；本工具用 **CDP** 读页面，并直调渲染层内部（Redux store / IPC / React handler）——**不模拟鼠标、不抢焦点**。
-- 运行本体：`cdp-bridge.js`（主入口：启动 / 状态 / 下载 / 异步等待 / 通知 / 通用 dispatch+IPC）与 `cdp-ops.js` 等页面脚本，Node ≥ 22，零 npm 依赖；启动器在 `cmd/`。
+- 运行本体：`src/cdp-bridge.js`（主入口：启动 / 状态 / 下载 / 异步等待 / 通知 / 通用 dispatch+IPC）与 `src/cdp-ops.js` 等页面脚本，Node ≥ 22，零 npm 依赖；启动器在 `cmd/`。
 - **运行时只有 Node**：原生层 `quarkctl.py`（Python + ctypes）已于 2026-10-19 删除；别再引入 Python / ctypes。机器相关配置全走环境变量（`QUARK_CLIENT_EXE` / `QUARK_JOB_DIR` / `CDP_HOST` / `CDP_PORT`）；换机先 `doctor`。
 
 ## 2. 目录约定（硬规则）
 
 ```
 quark-cli/
-├─ cdp-bridge.js / cdp-*.js        运行本体，根目录只放能跑的东西 + 文档
 ├─ AGENTS.md                       规则 + 地图
 ├─ README.md                       人读的完整记录（背景 / 用法 / 历史）
+├─ src/                            运行本体（cdp-bridge.js / cdp-ops.js / cdp-*.js）
 ├─ cmd/                            固定入口启动器（.cmd，只用 Node）
 ├─ docs/                           spec / operations / status / history
 └─ test/
    ├─ scripts/                     一次性 CDP 驱动脚本（早期实验）
-   └─ lab/                         注入页面的 JS 探针（配合 cdp-eval-file.js）
+   └─ lab/                         注入页面的 JS 探针（配合 src/cdp-eval-file.js）
 ```
 
-1. **根目录只放运行本体 + AGENTS.md + README.md。** 规则进本文件，事实进 `docs/`，一次性脚本进 `test/`。
+1. **根目录只放 AGENTS.md / README.md + 目录。** 运行本体进 `src/`，规则进本文件，事实进 `docs/`，一次性脚本进 `test/`。
 2. `cmd/` 只放固定入口启动器；新入口先想能不能并入现有子命令，不能才加 `.cmd`。
-3. 一次性实验进 `test/scripts/`（Node 脚本）或 `test/lab/`（页面内 JS 片段）；确认长期有用再提升到根目录。
+3. 一次性实验进 `test/scripts/`（Node 脚本）或 `test/lab/`（页面内 JS 片段）；确认长期有用再提升到 `src/`。
 4. 运行时垃圾：`tmp/quark-jobs/`（job/log）、调试截图——用后删，不建目录收容（`tmp/` 已被 gitignore）。
 5. 这棵树是最小骨架，不是上限。新建根目录必须：写清为什么放不进现成目录 → 登记进上面的树（带一句用途）→ 同类只许一个。`misc/` `temp/` `tmp/` `backup/` 不建。
 
 ## 3. 领域硬规则（最重要）
 
-1. **控制通路优先级**：① `cdp-bridge.js` 直调 store / IPC / React handler（下载已实测无需鼠标、无需焦点）；② CDP 输入事件（`cdp-ops.js`）用于确实需要指针的页面操作。原生点击 / 焦点兜底已随 Python 一起删除。
-2. **CDP 输入前置顶**：搜索 / 勾选 / 快捷键前先 `node cdp-ops.js bring-front`；`hasFocus=false` 时输入会被吞。
+1. **控制通路优先级**：① `src/cdp-bridge.js` 直调 store / IPC / React handler（下载已实测无需鼠标、无需焦点）；② CDP 输入事件（`src/cdp-ops.js`）用于确实需要指针的页面操作。原生点击 / 焦点兜底已随 Python 一起删除。
+2. **CDP 输入前置顶**：搜索 / 勾选 / 快捷键前先 `node src/cdp-ops.js bring-front`；`hasFocus=false` 时输入会被吞。
 3. **成功判据**：保存成功 = `转存的内容` 刷新后出现条目；下载成功 = 任务 `status=FINISH` 且文件字节数匹配（见 job 文件）。
 4. **长任务走异步**：`download --async` + 后台 `wait`（进程退出即完成 / 提醒），不要让 agent 前台阻塞轮询。
 5. **通知**：Quark 的完成通知默认关，先 `notify-enable`；`wait` 抓通知窗文本，抓不到仍按任务状态收尾。

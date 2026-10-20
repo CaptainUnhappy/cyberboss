@@ -54,7 +54,7 @@ const path = require('node:path');
 const HOST = process.env.CDP_HOST || '127.0.0.1';
 const PORT = Number(process.env.CDP_PORT || 9222);
 const DEFAULT_PAGE = 'index.html';
-const JOB_DIR = process.env.QUARK_JOB_DIR || path.join(__dirname, 'tmp', 'quark-jobs');
+const JOB_DIR = process.env.QUARK_JOB_DIR || path.join(__dirname, '..', 'tmp', 'quark-jobs');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function ensureJobDir() { fs.mkdirSync(JOB_DIR, { recursive: true }); }

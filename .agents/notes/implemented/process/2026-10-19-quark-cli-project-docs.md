@@ -47,3 +47,4 @@ Status: implemented
 - **未覆盖**：`status` / `list-targets` 已实测通过；UI 常量、输入注入与动作栏按钮未重测（客户端窗口在屏幕外，本轮没做 GUI 操作）；文档里的常量仍来自代码与 README。
 - **遗留**：`test/lab` / `test/scripts` 的探针没有"怎么复跑"的说明，等真要用第二次再补（空规则不算数）。
 - **2026-10-19 后续调整**：工具已删除 Python 原生层（`quarkctl.py` / `cmd/quarkctl.cmd`），变为 Node-only；`docs/spec.md` 去掉原生窗口/ctypes 事实，`docs/operations.md` 去掉 19 个子命令表，根目录运行本体改为 `cdp-*.js`。见 [simplification note](../simplification/2026-10-19-quark-cli-drop-python-native-layer.md)。
+- **2026-10-20 后续调整**：6 个运行脚本（`cdp-*.js`）已整体移入 `src/`，根目录只保留 `AGENTS.md` / `README.md` 与目录；命令路径改为 `node src/cdp-bridge.js ...`。见 [layout note](../simplification/2026-10-20-quark-cli-src-layout.md)。
