@@ -42,6 +42,21 @@
 | CDP 端点 | `CDP_HOST` / `CDP_PORT`（默认 `127.0.0.1:9222`） | cdp-ops.js / cdp-bridge.js |
 | 运行依赖 | Node ≥ 22（内置 fetch/WebSocket）；原生层 Python 3（标准库）；零 npm / pip 依赖 | package.json / requirements 均不存在 |
 
+### 运行时与 ctypes（2026-10-19）
+
+`quarkctl.py` 是**原生层**，用 Python 标准库 `ctypes` 直接调 Win32：
+
+| ctypes / Win32 | 用途 | 对应子命令 |
+|---|---|---|
+| `EnumWindows` / `GetWindowThreadProcessId` / `GetWindowTextW` / `GetClassNameW` / `GetWindowRect` | 枚举顶层窗口、按标题找客户端、取几何 | `status` / `windows` / `focus` / `move` / `clickwin` |
+| `GetForegroundWindow` / `SetForegroundWindow` | 前台判定与置顶 | `focus` / `status` |
+| `SendInput`（KEYBDINPUT）/ `SetCursorPos` / `mouse_event` | 合成键盘 / 鼠标输入 | `click` / `download` / `keys` / `probe-keys` / `wheel` |
+| `PostMessage(WM_CLOSE)` | 关窗且不抢焦点 | `close` |
+| `SetWindowPos` | 移动窗口 / 挪出屏幕 | `move` |
+| GDI（`CreateCompatibleDC` / `BitBlt` / `GetDIBits`） | 桌面截图与亮度采样（黑屏守卫） | `shot` / `desktop` |
+
+**不需要 Python 的场景**：只用 `cdp-bridge.js`（CDP / Redux / IPC）做启动、状态、下载、异步等待、通知时，全程不碰 ctypes；Node 侧零依赖。只有需要原生窗口操作 / 坐标输入 / GDI 截图 / 强置顶兜底时才需要 Python 与 ctypes。
+
 ### 窗口与输入（2026-09-18 实测）
 
 | 事实 | 值 | 证据 |

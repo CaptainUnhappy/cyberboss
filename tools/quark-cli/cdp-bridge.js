@@ -27,6 +27,8 @@
  *            [--detach-wait] [--wait-timeout <seconds>]
  *   wait --job <jobId|file> [--timeout <seconds>] [--interval-ms N] [--out <file>]
  *                                             wait for Quark's own finish signal (no CDP input)
+ *   launch [--url <share-url>] [--port 9222] [--exe <path>] [--force]
+ *                                             start Quark with CDP (Node only; WMI-detached)
  *   jobs                                      list async download jobs
  *   doctor                                    self-check: node/CDP/pages/notification/job dir
  *   prefs                                     show notification / download preferences
@@ -57,6 +59,15 @@ const JOB_DIR = process.env.QUARK_JOB_DIR || path.join(__dirname, 'tmp', 'quark-
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function ensureJobDir() { fs.mkdirSync(JOB_DIR, { recursive: true }); }
 function writeJob(file, job) { fs.writeFileSync(file, JSON.stringify(job, null, 1)); }
+function wmiCreate(cmdline) {
+  const { execFileSync } = require('node:child_process');
+  const ps = `Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='${String(cmdline).replace(/'/g, "''")}'} | ConvertTo-Json -Compress`;
+  const raw = execFileSync('powershell', ['-NoProfile', '-Command', ps], { encoding: 'utf8', timeout: 20000, windowsHide: true }).trim();
+  const created = JSON.parse(raw);
+  if (created.ReturnValue !== 0) throw new Error('WMI ReturnValue ' + created.ReturnValue);
+  return { pid: created.ProcessId, method: 'wmi' };
+}
+
 function jobFile(ref) {
   if (!ref) throw new Error('missing --job');
   const direct = fs.existsSync(ref) ? ref : null;
@@ -326,6 +337,57 @@ async function cmdJobs() {
     catch { return { file: f, state: 'unreadable' }; }
   });
   return { dir: JOB_DIR, jobs: rows };
+}
+
+async function cmdLaunch() {
+  const exe = String(arg('exe', process.env.QUARK_CLIENT_EXE || process.env.CYBERBOSS_QUARK_EXE || 'D:\\Tools\\QuarkCloudDrive\\quark_cloud_drive.exe'));
+  const port = Number(arg('port', PORT));
+  const url = String(arg('url', ''));
+  const force = !!arg('force', false);
+  const waitSec = Number(arg('wait', 40));
+
+  // Already listening? Reuse it unless --force.
+  try {
+    const v = await (await fetch(`http://${HOST}:${port}/json/version`)).json();
+    if (v && v.webSocketDebuggerUrl && !force) {
+      const pages = (await (await fetch(`http://${HOST}:${port}/json`)).json()).filter((t) => t.type === 'page');
+      return { ok: true, alreadyRunning: true, endpoint: `${HOST}:${port}`, pages: pages.length, hint: 'use --force to restart' };
+    }
+  } catch {}
+
+  if (!fs.existsSync(exe)) return { ok: false, error: 'client exe not found: ' + exe, hint: 'set QUARK_CLIENT_EXE or pass --exe' };
+  try { require('node:child_process').execFileSync('taskkill', ['/im', 'quark_cloud_drive.exe', '/f'], { stdio: 'ignore', timeout: 15000, windowsHide: true }); } catch {}
+  await sleep(1500);
+
+  const argv = [`"${exe}"`, `--remote-debugging-port=${port}`];
+  if (url) argv.push(`"${url}"`);
+  let started;
+  try { started = wmiCreate(argv.join(' ')); }
+  catch (e) {
+    const { spawn } = require('node:child_process');
+    const child = spawn(exe, ['--remote-debugging-port=' + port].concat(url ? [url] : []), { detached: true, stdio: 'ignore', windowsHide: true });
+    child.unref();
+    started = { pid: child.pid, method: 'spawn', wmiError: e.message };
+  }
+
+  const startedAt = Date.now();
+  let pages = null;
+  while (Date.now() - startedAt < waitSec * 1000) {
+    try {
+      const list = await (await fetch(`http://${HOST}:${port}/json`)).json();
+      pages = list.filter((t) => t.type === 'page');
+      if (pages.length) break;
+    } catch {}
+    await sleep(1000);
+  }
+  return {
+    ok: !!pages,
+    pid: started.pid,
+    method: started.method,
+    endpoint: `${HOST}:${port}`,
+    pages: pages ? pages.length : 0,
+    waitedMs: Date.now() - startedAt
+  };
 }
 
 async function cmdDoctor() {
@@ -657,7 +719,7 @@ async function cmdEval() {
 
 async function main() {
   const cmd = process.argv[2];
-  const commands = { targets: cmdTargets, state: cmdState, files: cmdFiles, download: cmdDownload, wait: cmdWait, jobs: cmdJobs, doctor: cmdDoctor, prefs: cmdPrefs, 'notify-enable': cmdNotifyEnable, dispatch: cmdDispatch, call: cmdCall, 'react-click': cmdReactClick, eval: cmdEval };
+  const commands = { targets: cmdTargets, state: cmdState, files: cmdFiles, download: cmdDownload, wait: cmdWait, jobs: cmdJobs, launch: cmdLaunch, restart: cmdLaunch, doctor: cmdDoctor, prefs: cmdPrefs, 'notify-enable': cmdNotifyEnable, dispatch: cmdDispatch, call: cmdCall, 'react-click': cmdReactClick, eval: cmdEval };
   const fn = commands[cmd];
   if (!fn) {
     console.error('usage: cdp-bridge.js <' + Object.keys(commands).join('|') + '> [options]');

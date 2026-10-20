@@ -16,6 +16,7 @@
 - 2026-10-19：建立文档规范（AGENTS.md + docs/ + test/ 归位，一次性脚本移入 test/）。
 - 2026-10-19：重验运行环境 —— 在 agent 会话（Windows Session 8）启动客户端 + CDP 9222；`status` 识别窗口，`list-targets` 返回 6 个页面（首页 / 分享链接 / 收银台 / PDF 预览等）。
 - 2026-10-19：用 REA CLI 分析客户端 JS（`app.asar` 目录，12 个源，evidence `ev_4de46f94…`）；新增 `cdp-bridge.js`，实测无鼠标 / 无焦点下载 PDF（1,028,784 B）与 JPG（1,048,183 B）成功。
+- 2026-10-19：Node-only 模式：`cdp-bridge.js launch/doctor/state/files/download/wait/notify-enable` 可独立完成闭环（含启动客户端，WMI 独立进程），不需要 Python / ctypes；
 - 2026-10-19：便携化：全目录零 npm/pip 依赖；客户端 / 解释器 / 任务目录 / CDP 端点全部环境变量化（`QUARK_*`，兼容旧名）；`doctor` 自检；`--detach-wait` 用 WMI 起独立等待进程；整目录拷到仓库外实测 `doctor` / `state` / `quarkctl.cmd` 均可用。
 - 2026-10-19：新增异步模式 `download --async` + `wait`（后台进程轮询，不消耗 token）+ `jobs` / `prefs` / `notify-enable`；把 `wait` 挂成 agent 后台任务，完成即退出并带回 Quark 任务状态 / 通知。实测 47 MB mp4：后台 `wait` 66.8 秒退出、通知窗文本完整捕获，下载期间 agent 并行改文档。
 

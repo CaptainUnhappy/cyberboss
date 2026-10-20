@@ -236,7 +236,7 @@ node cdp-ops.js window-state                         # 查 visibilityState / has
 
 **换机器（同一份夸克客户端）**
 1. 复制整个 `tools/quark-cli/` 文件夹。
-2. 装 Node.js ≥ 22（`cdp-bridge.js` / `cdp-ops.js` 用内置 `fetch` / `WebSocket`）；原生层 `quarkctl.py` 另需 Python 3（只用标准库）。
+2. 装 Node.js ≥ 22（`cdp-bridge.js` / `cdp-ops.js` 用内置 `fetch` / `WebSocket`）；**只用 Node 就够了**（启动、状态、下载、异步等待、通知都在 `cdp-bridge.js` 里）。`quarkctl.py`（Python 3，纯 ctypes）只用于原生窗口 / 鼠标兜底，可完全不装。
 3. 确认夸克客户端路径、版本一致、账号已登录；用 `--remote-debugging-port=9222` 启动（或用 `quarkctl.py restart --debug-port 9222`）。
 4. 跑 `node cdp-bridge.js doctor`，应看到 `ok:true`、页面数、登录态、通知开关、客户端版本 `6.6.7.727`。
 
@@ -248,6 +248,20 @@ node cdp-ops.js window-state                         # 查 visibilityState / has
 | `QUARK_PYTHON` | 跑 `quarkctl.py` 的 Python | `CYBERBOSS_PYTHON` |
 | `QUARK_JOB_DIR` | 异步任务目录（默认 `<工具>/tmp/quark-jobs`） | — |
 | `CDP_HOST` / `CDP_PORT` | CDP 端点（默认 `127.0.0.1:9222`） | — |
+
+**只用 Node 的最小路径（不需要 Python / ctypes）**
+
+```bash
+node cdp-bridge.js launch              # 启动客户端 + 调试端口（WMI 起独立进程；已在跑则复用）
+node cdp-bridge.js doctor              # 自检
+node cdp-bridge.js state               # 登录态 / 当前目录 / 任务计数
+node cdp-bridge.js files --filter pdf  # 当前目录条目
+node cdp-bridge.js download --name 大文件.mp4 --save-path D:\tmp\dl --async
+node cdp-bridge.js wait --job <jobId> --timeout 3600
+node cdp-bridge.js notify-enable       # 让 Quark 弹自己的完成通知（默认关）
+```
+
+Python 侧（`quarkctl.py`）与 Node 侧互相独立：Python 不依赖 Node，Node 也不依赖 Python。只有需要"原生窗口 / 坐标点击 / GDI 截图 / 强置顶"时才装 Python。
 
 **任意 agent 的异步用法**
 - `download --async` 拿到 `jobId`，然后让该 agent 用**自己的后台任务能力**跑 `wait --job <id>`；进程退出即完成/提醒，结果在 `tmp/quark-jobs/<jobId>.json`。

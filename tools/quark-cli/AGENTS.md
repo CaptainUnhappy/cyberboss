@@ -20,7 +20,7 @@
 ## 1. 项目是什么
 
 - 驱动**夸克网盘桌面客户端**的 CLI：客户端没有 CLI / 本地 HTTP API / 可用的 URL 协议，只能驱动窗口；本工具分两层——`quarkctl.py`（Win32 原生层）与 `cdp-ops.js`（Chromium 网页层，CDP），每步打印机器可读状态行。
-- 运行本体：`quarkctl.py`（Python 3.11，纯 ctypes，零第三方依赖）、`cdp-ops.js` 及辅助脚本、`cdp-bridge.js`（无鼠标 / 无焦点：store + IPC + React handler 直调），Node ≥ 22 零依赖；启动器在 `cmd/`。
+- 运行本体：`cdp-bridge.js` / `cdp-ops.js` 等（Node ≥ 22，零依赖，**只用 Node 即可启动 / 状态 / 下载 / 等待 / 通知**）；`quarkctl.py`（Python 3，纯 ctypes）只做原生窗口 / 鼠标兜底，可完全不装。启动器在 `cmd/`。
 - 不可替代、不能覆盖：客户端路径 / 解释器 / 任务目录 / CDP 端点都是 per-machine 配置（`QUARK_CLIENT_EXE` / `QUARK_PYTHON` / `QUARK_JOB_DIR` / `CDP_HOST` / `CDP_PORT`；旧名 `CYBERBOSS_*` 兼容）；客户端当前可在 agent 会话启动 + CDP 可用（2026-10-19 重验）；**换机器 / 升级客户端后用 `doctor` 先验**。工具零 npm/pip 依赖，整个目录可单独拷走给任何 agent 用。
 
 ## 2. 目录约定（硬规则）

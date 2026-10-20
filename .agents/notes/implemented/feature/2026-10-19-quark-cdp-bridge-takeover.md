@@ -46,7 +46,8 @@ Quark 的通知需要两个开关都为真：`permissionSwitch.notificationEnabl
 - 不引入 npm / pip 依赖；Node ≥ 22（内置 fetch/WebSocket）+ Python 3（原生层可选）。
 - 机器相关配置全走环境变量：`QUARK_CLIENT_EXE` / `QUARK_PYTHON` / `QUARK_JOB_DIR` / `CDP_HOST` / `CDP_PORT`；旧 `CYBERBOSS_*` 名继续兼容。
 - 异步任务目录默认落在工具自己的 `tmp/quark-jobs`（随目录拷走，自包含）。
-- 新增 `doctor`（页面数 / 登录态 / 通知开关 / 客户端版本）做换机自检。
+- 新增 `launch`（Node 独占：taskkill + WMI 启动 + 等 CDP；已在跑则复用）与 `doctor`（页面数 / 登录态 / 通知开关 / 客户端版本）做换机自检。
+- **Node-only 闭环**：`launch/doctor/state/files/download/wait/notify-enable` 全部在 `cdp-bridge.js` 里，不需要 Python / ctypes；`quarkctl.py`（Python 3 + ctypes）只保留原生窗口 / 鼠标 / GDI 截图兜底，可完全不装。两侧互不依赖。
 - `--detach-wait` 在 Windows 用 WMI 创建等待进程，避开 agent 对子进程树的回收；普通 shell 也能用。
 - 跨仓库笔记引用降级为普通文本并标注"仅 monorepo 内"，单发时不会出现死链。
 
@@ -72,6 +73,7 @@ REA 的使用（用户指定）：本会话的 REA MCP 桥不可用（任何 `mc
 - 便携：把 `tools/quark-cli` 整体拷到 `C:\Users\79388\AppData\Local\Temp\quark-cli-portable\quark-cli`（仓库外）后，`doctor`（ok:true、6 页面、登录态、通知开关、版本 6.6.7.727）、`state`、`cmd\quarkctl.cmd status` 均正常；`QUARK_JOB_DIR` 覆盖生效；默认 job 目录为 <拷贝目录>/tmp/quark-jobs。
 - 独立等待：`download --async --detach-wait` 经 WMI 创建 `wait`（`waitPid=12596`、`waitMethod=wmi`），跨调用存活并在 10.2 秒后把 job 写成 `state=completed`、`file.bytes=1,048,183`。
 - `doctor` 退出码修复：早期在 libuv 关闭 WebSocket 期间 `process.exit` 触发 assertion（0xC0000409）；延后 300ms 强制退出并去掉额外 Node fetch 后稳定为 0。
+- Node-only 启动：`launch` 检测到 9222 已在听→`alreadyRunning`；`--force` 走 `taskkill` + WMI 启动，1.0 秒后 CDP 出现页面；6 秒后 `doctor` 登录态恢复、6 个页面。全程未调用 Python。
 
 文档与 README 已同步（`README.md` 新增"无鼠标接管"与"便携性 / 其他 agent"两节、`docs/spec.md` 新增"渲染层内部接口"与"便携配置"表、`docs/operations.md` 新增命令表 / 踩坑 / 便携节、`docs/status.md` / `docs/history.md` 回填）。`npm run verify-notes` 通过。
 
@@ -83,6 +85,7 @@ REA 的使用（用户指定）：本会话的 REA MCP 桥不可用（任何 `mc
 - **走网页版 / 后端 API（带 cookie）**：最强理由是彻底脱离客户端，可服务器化。否决原因：需要解密客户端 cookie 并复现签名头，账号风控与维护成本最高；本次目标只需"本机无鼠标自动化"，渲染层直调已足够。
 - **把能力塞进 `quarkctl.py`（原生层）**：最强理由是保持单一 CLI 入口。否决原因：该能力完全建立在 CDP + 渲染层 JS 上，放进 Python 只会增加一层调用；新增 `cdp-bridge.js` 与既有 `cdp-*.js` 同层，职责清晰。
 - **异步等待用前台阻塞（agent 在 `download` 里等）**：最强理由是调用方只写一条命令、结果直接返回。否决原因：等待期间 agent 回合被占住，大文件（47 MB 约 40 秒，2 GB 更久）会白烧 token/时间；改用 `--async` + 后台 `wait`，进程退出由 harness 提醒，下载期间可并行做别的。
+- **只保留 Python 单运行时（去掉 Node）**：最强理由是原生层本来就是 Python，能少装一个运行时。否决原因：Python 标准库没有 WebSocket 客户端，要在 `urllib` 上手写握手/帧解析才能连 CDP，代码量与脆弱性都更高；而 Node ≥22 内置 `fetch`/`WebSocket`，零依赖即可完成全部 CDP 操作，Node-only 是成本更低的单边方案（Python 保留为可选原生兜底）。
 - **只面向 DSH（用它的后台 job / MCP 工具做提醒）**：最强理由是当前会话里验证最省事，提醒直接进聊天。否决原因：用户明确要求 Codex / Claude 等任意 agent 与另一台电脑都能用；DSH 专有机制会把工具锁死在一个宿主里。最终把完成信号做成"进程退出码 + stdout JSON + job 文件"，任何 agent 用自有后台能力或普通 shell 都能消费。
 - **用 `config.json` 代替环境变量**：最强理由是对非技术用户更直观、路径集中。否决原因：Python / Node / 批处理三方读同一份 JSON 要各自实现解析，且现有 `CYBERBOSS_*` 变量还在用；5 个配置项不值得引入格式，环境变量是三种进程都原生支持的最小公约数。
 - **只轮询目标文件是否出现，不抓 Quark 通知**：最强理由是最稳、不依赖客户端内部事件。否决原因：文件出现 ≠ 任务成功（目录/多文件/失败重试），而且用户明确要求用 Quark 自己的通知；实现里两者都留：任务状态是成功判据，通知窗是"完成提醒"的可读证据。
@@ -90,6 +93,7 @@ REA 的使用（用户指定）：本会话的 REA MCP 桥不可用（任何 `mc
 ## Consequences
 
 - **收益**：下载不再依赖鼠标、前台或窗口可见性；`state` / `files` / `dispatch` 把客户端的 model 层变成可脚本接口，后续上传 / 分享 / 批量操作可以按同一模式扩展；失败时能直接看到 store 状态与任务计数，比"点不动"可诊断。
+- **运行时取舍**：推荐 Node-only；Python + ctypes 只在原生窗口 / 坐标 / 截图 / 强置顶场景需要，装不装都能用 CDP 接管。
 - **便携性的代价**：目录里会生成 `tmp/quark-jobs/`（根 .gitignore 的 `tmp/` 规则覆盖）；`--detach-wait` 依赖 Windows + PowerShell（WMI），非 Windows 不可用（工具本身也只在 Windows 跑）；`doctor` 只证明能连上并读到偏好，不校验文件系统权限。
 - **代价**：接口是客户端内部实现（`window.store`、`quantum.ipc`、Redux model 名），客户端升级随时可能改；`cdp-bridge.js` 需要跟着实测重标。绕过 UI 也意味着跳过了页面层可能做的校验，使用时必须自己保证参数正确、只操作授权范围内的文件。
 - **未覆盖**：上传 / 分享 / 批量 / 删除等 model action 尚未逐一实测；部分转发型 IPC 会超时（已加超时，但原因未查清）；大文件、断点续传、磁盘不足等失败路径未验证；`react-click` 只能调 handler，不等价于完整用户手势（依赖 `isTrusted` 的流程不适用）。

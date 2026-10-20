@@ -58,6 +58,21 @@
 | `cdp-search-share.js` | 在分享窗搜索框输入并转储结果（`cmd\e2e-share-pdf.cmd` 依赖） |
 | `cdp-bridge.js` | **无鼠标 / 无焦点接管**：读 store、跑 model action、调 IPC、直调 React handler |
 
+## Node-only 最小路径（不需要 Python）
+
+只用 `cdp-bridge.js` 就能完成日常闭环，不需要 Python / ctypes：
+
+```bash
+node cdp-bridge.js launch        # 启动 + --remote-debugging-port=9222（WMI 独立进程）
+node cdp-bridge.js doctor        # 自检：页面 / 登录 / 通知开关 / 版本
+node cdp-bridge.js state         # 登录态 / 当前目录 / 任务计数
+node cdp-bridge.js download --name 大文件.mp4 --save-path D:\tmp\dl --async
+node cdp-bridge.js wait --job <jobId> --timeout 3600
+node cdp-bridge.js notify-enable # 首次：打开 Quark 自己的通知
+```
+
+需要原生窗口 / 坐标点击 / GDI 截图 / 强置顶时才用 `quarkctl.py`（Python + ctypes）；两侧互不依赖。
+
 ## 无鼠标接管（cdp-bridge.js，2026-10-19）
 
 渲染层是普通 Electron/Chromium 页面，暴露了 `window.store`（Redux）与 `window.quantum.ipc`。`cdp-bridge.js` 直接调它们，**不发输入事件、不需要前台窗口**：
@@ -69,6 +84,7 @@
 | `download` | 建下载任务并轮询落盘；`--async` 立即返回 `jobId` | `node cdp-bridge.js download --name "指南.pdf" --save-path D:\tmp\dl --wait 60` |
 | `wait` | 后台等 Quark 完成信号（任务状态 + 通知窗），不阻塞 agent | `node cdp-bridge.js wait --job <jobId> --timeout 3600` |
 | `jobs` | 列出异步任务 | `node cdp-bridge.js jobs` |
+| `launch` | 启动客户端 + CDP（WMI 独立进程；已在跑则复用，`--force` 重启） | `node cdp-bridge.js launch [--force] [--url <share>]` |
 | `prefs` | 查看通知 / 下载偏好 | `node cdp-bridge.js prefs` |
 | `notify-enable` | 打开 Quark 自己的通知权限（默认 false） | `node cdp-bridge.js notify-enable` |
 | `dispatch` | 通用 model action | `node cdp-bridge.js dispatch --model downloadTask --action createNormalTasks --args '[...]'` |

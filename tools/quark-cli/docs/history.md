@@ -2,6 +2,7 @@
 
 一行一次会话，新的在最上面。**只读前 10 行**，更早的按需往下翻，不要整份读进来。
 
+- 2026-10-19 · Node-only 闭环：`launch`（WMI 启动 + CDP 等待）加入 `cdp-bridge.js`；只用 Node 即可启动 / 状态 / 下载 / 异步等待 / 通知，Python + ctypes 仅作原生窗口兜底。
 - 2026-10-19 · 便携化：`QUARK_*` 环境变量 + 自包含 job 目录 + `doctor` + `--detach-wait`（WMI）；仓库外拷贝目录实测可用。
 - 2026-10-19 · 异步下载：`download --async` + 后台 `wait`（`tmp/quark-jobs/*.json`），完成时后台任务退出提醒 agent；`notify-enable` 打开 Quark 通知权限，`wait` 抓 Quark 通知窗（实测 mp4 47 MB / 66.8 s，通知文本完整）。
 - 2026-10-19 · 无鼠标接管：REA CLI 分析客户端 JS 后新增 `cdp-bridge.js`（store / IPC / React handler 直调）；实测下载 PDF 1,028,784 B 与 JPG 1,048,183 B，客户端窗口在屏幕外、无焦点。
