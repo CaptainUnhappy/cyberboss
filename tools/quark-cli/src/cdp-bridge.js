@@ -245,17 +245,20 @@ async function cmdFiles() {
   const { s } = await sessionFor(arg('page', DEFAULT_PAGE));
   const out = await s.eval(`(() => {
     const st = window.store.getState();
-    const list = (st.allFiles && st.allFiles.list) || [];
+    const hash = location.hash || '';
+    const mode = hash.includes('/list/saveas') ? 'saveas' : 'folder';
+    const sf = st.saveFiles || {};
+    const af = st.allFiles || {};
+    const list = (mode === 'saveas' ? sf.saveasList : af.list) || [];
     const f = ${S(filter)};
-    const rows = list.filter((x) => !f || (x.file_name || '').includes(f)).slice(0, ${limit})
-      .map((x) => ({ fid: x.fid, name: x.file_name, size: x.size, dir: !!x.dir, type: x.file_type }));
-    return JSON.stringify({ path: (st.allFiles.pathList || []).map((p) => p.text), total: list.length, rows });
+    const rows = list.filter((x) => x && x.file_name && (!f || String(x.file_name).includes(f))).slice(0, ${limit})
+      .map((x) => ({ fid: x.fid, name: x.file_name, size: x.size, dir: !!(x.dir || x.file_type === 0), type: x.file_type }));
+    const pathList = mode === 'saveas' ? ['转存的内容'] : (af.pathList || []).map((p) => p.text);
+    return JSON.stringify({ mode, path: pathList, total: list.length, rows });
   })()`);
   s.close();
-  const parsed = JSON.parse(out);
-  return parsed;
+  return JSON.parse(out);
 }
-
 async function cmdDownload() {
   const fid = arg('fid', '');
   const name = arg('name', '');
@@ -268,18 +271,25 @@ async function cmdDownload() {
   const { s, page } = await sessionFor(arg('page', DEFAULT_PAGE));
   const out = await s.eval(`(async () => {
     const st = window.store.getState();
-    const list = (st.allFiles && st.allFiles.list) || [];
+    const hash = location.hash || '';
+    const mode = hash.includes('/list/saveas') ? 'saveas' : 'folder';
+    const sf = st.saveFiles || {};
+    const af = st.allFiles || {};
+    const primary = (mode === 'saveas' ? sf.saveasList : af.list) || [];
+    const secondary = (mode === 'saveas' ? af.list : sf.saveasList) || [];
     const fid = ${S(String(fid))};
     const name = ${S(String(name))};
-    const f = fid ? list.find((x) => x.fid === fid) : list.find((x) => (x.file_name || '').includes(name));
-    if (!f) return JSON.stringify({ ok: false, error: 'file not found in current folder', available: list.map((x) => x.file_name).slice(0, 30) });
-    const info = Object.assign({}, f, { dir_fid: f.pdir_fid, file: !!f.file });
+    const findIn = (list) => fid ? list.find((x) => x && x.fid === fid) : list.find((x) => x && x.file_name && String(x.file_name).includes(name));
+    const f = findIn(primary) || findIn(secondary);
+    if (!f) return JSON.stringify({ ok: false, error: 'file not found in current list', mode, available: primary.concat(secondary).map((x) => x.file_name).slice(0, 40) });
+    const usedSource = primary.includes(f) ? mode : (mode === 'saveas' ? 'folder' : 'saveas');
+    const info = Object.assign({}, f, { dir_fid: f.pdir_fid, file: true });
     const before = window.store.getState().downloadTask;
     try {
       await window.store.dispatch.downloadTask.create({
         savePath: ${S(String(savePath))},
         infos: [info],
-        source: ${S(source)},
+        source: ${S(source)} + ':' + usedSource,
         extraParams: {}
       });
     } catch (e) {
@@ -288,10 +298,12 @@ async function cmdDownload() {
     const after = window.store.getState().downloadTask;
     return JSON.stringify({
       ok: true,
+      mode,
+      source: usedSource,
       fid: f.fid,
       name: f.file_name,
       size: f.size,
-      isDir: !!f.dir,
+      isDir: !!(f.dir || f.file_type === 0),
       savePath: ${S(String(savePath))},
       tasks: {
         completeBefore: (before.completeTasks || []).length,

@@ -12,7 +12,11 @@
 node src/cdp-bridge.js launch            # 启动客户端 + --remote-debugging-port=9222（WMI 独立进程；已在跑则复用）
 node src/cdp-bridge.js doctor            # 自检：页面数 / 登录态 / 通知开关 / 客户端版本 / job 目录
 node src/cdp-bridge.js state             # 登录态 / 当前目录 / 下载任务计数
-node src/cdp-bridge.js files --filter pdf  # 当前目录条目（fid / name / size）
+node src/cdp-bridge.js files --filter pdf  # 当前页面目录条目（fid / name / size）
+node src/cdp-nav.js cd --root             # 回「转存的内容」根
+node src/cdp-nav.js ls --filter 关键字    # 列根目录 / 当前文件夹
+node src/cdp-nav.js cd --name 关键字      # 进入子文件夹
+node src/cdp-nav.js tree --depth 2        # 递归看子文件夹与内容
 node src/cdp-bridge.js download --name 大文件.mp4 --async     # 默认存到 <工具>/downloads
 node src/cdp-bridge.js wait --job <jobId> --timeout 3600
 node src/cdp-bridge.js notify-enable     # 首次：打开 Quark 自己的下载完成通知（默认关）
@@ -36,6 +40,19 @@ node src/cdp-bridge.js notify-enable     # 首次：打开 Quark 自己的下载
 | `react-click --text <label> [--event]` | 直调元素的 React handler（不发输入事件） |
 | `eval --expr/--file` | 任意页面内 JS |
 
+### src/cdp-nav.js（文件夹浏览：转存的内容 / 子文件夹）
+
+| 命令 | 作用 |
+|---|---|
+| `pwd` | 当前路径（转存的内容 / 子文件夹栈） |
+| `ls [--filter] [--limit]` | 当前层的文件 / 文件夹 |
+| `cd --name <substr> \| --fid <fid> \| --root` | 进子文件夹 / 按 fid 跳 / 回根 |
+| `back` | 返回上一层 |
+| `tree [--depth 2] [--max-dirs 8] [--limit 300]` | 递归展开子文件夹与内容 |
+| `find --name <substr> [--depth 3]` | 在当前范围内递归找名字 |
+
+浏览器导航状态存在 `tmp/quark-nav.json`，所以每条命令之间知道自己在哪。
+
 ### src/cdp-ops.js（页面级 CDP 操作）
 
 `list-targets` / `share-info` / `share-enter` / `share-select` / `share-save` / `main-open-saveas` / `main-list` / `main-refresh` / `main-select` / `main-select-item` / `main-click-control` / `main-click-button` / `main-filter` / `window-state` / `bring-front`。
@@ -45,6 +62,19 @@ node src/cdp-bridge.js notify-enable     # 首次：打开 Quark 自己的下载
 `src/cdp-drive.js`（低层 CDP：`list/frames/dom/text/click/eval`）、`src/cdp-ax-click.js`（按无障碍名点击）、`src/cdp-eval-file.js`（注入 JS 文件）、`src/cdp-search-share.js`（分享页搜索）。
 
 > 下载默认落在 **`<工具>/downloads/`**，不需要也不建议让 agent 自己挑系统目录；要换位置显式传 `--save-path`，或设 `QUARK_DOWNLOAD_DIR`。
+
+## 检查一个文件夹（示例：15.MIniMAX-H3视频生成）
+
+```bash
+node src/cdp-nav.js cd --root                       # 到「转存的内容」根
+node src/cdp-nav.js ls --filter 15.MIniMAX          # 找到目标文件夹（fid + name）
+node src/cdp-nav.js cd --name 15.MIniMAX            # 进入；输出 12 个子文件夹
+node src/cdp-nav.js tree --depth 2 --max-dirs 4     # 看两层：子文件夹 + 里面的文件/大小
+node src/cdp-nav.js find --name MiniMax --depth 3   # 递归找名字
+node src/cdp-nav.js pwd / back                      # 看当前路径 / 返回上一层
+```
+
+实测（2026-10-20）：目标文件夹下 12 个子文件夹（`custom_nodes` / `diffusion_models` / `loras` / `text_encoders` 等）；`tree` 能列出 `diffusion_models` 里的 `.gguf` / `.safetensors` 及字节数；`find MiniMax` 返回多条文件名、路径与大小。
 
 ## 异步下载 + 后台提醒（推荐大文件）
 
@@ -95,6 +125,7 @@ node src/cdp-ops.js main-list --filter <关键字>     # 成功判据：转存�
 ## 相关笔记（仅 cyberboss monorepo 内有效；单独分发时忽略）
 
 - `../../.agents/notes/implemented/feature/2026-10-19-quark-cdp-bridge-takeover.md` — 无鼠标接管 / 异步下载
+- `../../.agents/notes/implemented/feature/2026-10-20-quark-cli-folder-navigation.md` — 转存的内容 / 子文件夹浏览
 - `../../.agents/notes/implemented/simplification/2026-10-19-quark-cli-drop-python-native-layer.md` — 删除 Python/ctypes 原生层
 - `../../.agents/notes/implemented/testing/2026-09-18-quark-share-download-in-isolated-session.md` — 分享链接历史验证
 

@@ -31,6 +31,32 @@
 | `jobs` / `prefs` / `notify-enable` | 任务、偏好、通知权限 |
 | `dispatch` / `call` / `react-click` / `eval` | 通用 Redux action / IPC / React handler / 页面 JS |
 
+## src/cdp-nav.js（文件夹浏览：转存的内容 / 子文件夹）
+
+| 命令 | 作用 |
+|---|---|
+| `pwd` | 当前路径 + 模式（saveas 根 / folder） |
+| `ls [--filter <substr>] [--limit N]` | 当前层的文件 / 文件夹（fid / name / size） |
+| `cd --name <substr> \| --fid <fid> \| --root` | 进子文件夹 / 按 fid 跳 / 回「转存的内容」根 |
+| `back` | 返回上一层 |
+| `tree [--depth 2] [--max-dirs 8] [--limit 300]` | 递归列出子文件夹与内容（扁平 path 数组） |
+| `find --name <substr> [--depth 3]` | 递归按名字查找，返回 path / size |
+
+导航状态存 `tmp/quark-nav.json`，每条命令独立执行也知道当前路径。
+
+示例（2026-10-20 实测）：
+
+```bash
+node src/cdp-nav.js cd --root                     # 转存的内容根（20 项）
+node src/cdp-nav.js ls --filter 15.MIniMAX        # 找到目标文件夹
+node src/cdp-nav.js cd --name 15.MIniMAX          # 进入（12 个子文件夹）
+node src/cdp-nav.js tree --depth 2 --max-dirs 4   # 子文件夹 + 内容
+node src/cdp-nav.js find --name MiniMax --depth 3 # 递归找
+node src/cdp-nav.js back / pwd
+```
+
+注意：树 / 查找会临时切换页面路由（`#/list/all/<fid>`），结束后自动回到起点；不要并发跑多个 nav 命令。
+
 ## src/cdp-ops.js（页面操作）
 
 `list-targets` / `share-info` / `share-enter` / `share-select` / `share-save` / `main-open-saveas` / `main-list` / `main-refresh` / `main-select` / `main-select-item` / `main-click-control` / `main-click-button` / `main-filter` / `window-state` / `bring-front`。

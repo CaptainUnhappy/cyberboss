@@ -47,6 +47,17 @@
 | 通知窗 | 独立页面 `modal-notification.html`，title `通知`；需 `permissionSwitch.notificationEnable` 与 `notificationSwitch.downloadEnable` 都为真 | 2026-10-19 实测 |
 | 无输入下载 | 窗口在屏幕外、`hasFocus=false` 时仍可按原字节数落盘 | 2026-10-19 实测 |
 
+### 文件夹浏览（2026-10-20 实测）
+
+| 事实 | 值 | 证据 |
+|---|---|---|
+| 转存的内容根 | 路由 `#/list/saveas`；列表在 `window.store.saveFiles.saveasList`（`listType=saveAs`，本机 20 项） | CDP 实测 |
+| 文件夹 | 路由 `#/list/all/<fid>`（fid-only 可用）；列表在 `window.store.allFiles.list`，`currentFid=fid` | 2026-10-20 实测 |
+| 子文件夹/文件字段 | `fid` / `file_name` / `size` / `dir`（或 `file_type===0`） | 2026-10-20 实测 |
+| 导航状态 | `<工具>/tmp/quark-nav.json`：`stack[{name,fid,hash}]` | cdp-nav.js |
+| 陷阱 | 在文件夹上下文里直接 dispatch `saveFiles.loadSaveAs({fid:"0"})` 不会恢复根列表；用 hash 回 `#/list/saveas`（保存的根列表仍在 `saveFiles`） | 2026-10-20 实测 |
+| 实测样例 | `15.MIniMAX-H3视频生成` fid `81e461c9…`；下有 12 个子文件夹；`diffusion_models` 里有 15.5 GB / 20.9 GB / 34.0 GB 等模型文件 | 2026-10-20 |
+
 ### 下载 / 通知基线（2026-10-19）
 
 - PDF：1,028,784 B；JPG：1,048,183 B；mp4：47,654,277 B（异步后台 `wait` 66.8 秒完成）。
