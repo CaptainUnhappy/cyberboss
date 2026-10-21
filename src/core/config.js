@@ -167,6 +167,9 @@ function readConfig() {
     wechatDbSelfWxid: readTextEnv("CYBERBOSS_WECHAT_DB_SELF_WXID"),
     wechatDbCacheDir: readTextEnv("CYBERBOSS_WECHAT_DB_CACHE_DIR"),
     wechatDbPythonCommand: readTextEnv("CYBERBOSS_WECHAT_DB_PYTHON") || "python",
+    // One reader request's budget. Long enough for a snapshot copy/decrypt while
+    // WeChat holds the database; see worker.js DEFAULT_REQUEST_TIMEOUT_MS.
+    wechatDbReaderTimeoutMs: readIntEnv("CYBERBOSS_WECHAT_DB_READER_TIMEOUT_MS") || 45_000,
     // Which conversations to watch. Display names or wxids both work; the reader
     // resolves either. Empty falls back to the WeFlow inbox scope, which the
     // operator has already curated, rather than to "every conversation on the

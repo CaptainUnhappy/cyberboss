@@ -44,3 +44,7 @@ Status: implemented
 - 收益：单轮慢 turn 不再冻结所有会话；消息延迟有一小时级上限；reader 超时噪声与它的根因分开，下一次排查不会再指错方向。
 - 代价：超预算之后 `accepted === false` 无法传回 poll（约 30 秒后的拒绝只留在后台日志里）。正常接受路径是同步的，概率低；真失败时 pending inbound 与回复义务账本仍会重试。
 - 未做：reader 每次启动仍要复制一份 snapshot，启动成本没降（这是另一条线）。
+
+## Follow-up（2026-10-21 01:45）
+
+上线后 97 分钟实测：polls=5310、errors=12、reader 重启 11 次、slowDeliveries=0、slow poll=0。消息不再延迟，但 20s 的单请求预算在微信写库时仍会误杀健康的 reader（12 次），每次都付一遍冷启动成本。于是把 worker 的默认单请求预算提到 45s（DEFAULT_REQUEST_TIMEOUT_MS，可用 CYBERBOSS_WECHAT_DB_READER_TIMEOUT_MS 覆盖）；45s 仍能兜住真正卡死的 reader，只是判死晚 25 秒。

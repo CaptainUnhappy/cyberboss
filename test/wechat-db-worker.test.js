@@ -40,6 +40,18 @@ function fakeChild() {
   return child;
 }
 
+/** Poll a condition in a fake-timer-free way: the worker's own retries are async. */
+async function until(predicate, timeoutMs = 1_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error("condition was not met in time");
+}
+
 function harness(options = {}) {
   const children = [];
   const spawnImpl = () => {
@@ -220,4 +232,54 @@ test("a kill that does not take is reported instead of leaking an orphan", async
   worker.kill("request timeout");
   await new Promise((resolve) => setTimeout(resolve, 80));
   assert.match(logs.warn.join("\n"), /kill did not take: pid=/);
+});
+
+// The 2026-10-14 outage, in one test. A reader that was asked to die but did not,
+// and then died LATE, took the worker's reference to its replacement with it - so
+// the worker lost track of a live reader and spawned another one on the next poll,
+// and every newcomer killed the reader before it (the snapshot cache allows one
+// serving process). 6,200 restarts and several orphaned readers later, every
+// `os.replace` into the plaintext snapshot failed with WinError 5, each reader
+// served the copy already on disk, and the bot read a snapshot frozen at 11:20
+// while people kept writing to the account. Nobody got an answer.
+test("a reader that dies late does not orphan its replacement", async () => {
+  const { worker, children } = harness({
+    requestTimeoutMs: 30,
+    killVerifyMs: 15,
+    restartCooldownMs: 0,
+  });
+  let killCalls = 0;
+  const first = worker.request({ cmd: "ping" });
+  first.catch(() => {});
+  // The stuck reader ignores the kill: it is still there when the next poll
+  // decides it wants a reader.
+  children[0].kill = () => { killCalls += 1; };
+  await assert.rejects(first, /did not answer within/);
+  const second = worker.request({ cmd: "ping" });
+  second.catch(() => {});
+  await until(() => children.length === 2);
+  assert.ok(
+    killCalls >= 2,
+    "the replacement must not be spawned on top of a reader that is still alive",
+  );
+  // Now the old process finally leaves. Its exit must not clear the reference to
+  // the reader that is actually serving.
+  children[0].exitCode = 1;
+  children[0].emit("exit", 1, null);
+  const third = worker.request({ cmd: "ping" });
+  third.catch(() => {});
+  assert.equal(children.length, 2, "the live reader has to stay the tracked one");
+  const id = JSON.parse(children[1].written.at(-1)).id;
+  children[1].respond({ id, ok: true });
+  assert.equal((await third).ok, true);
+  assert.equal(children.length, 2, "no further reader was spawned");
+});
+
+test("one request gets 45s by default, because a locked snapshot is not a dead reader", () => {
+  const worker = new WechatDbWorker({ spawnImpl: () => { throw new Error("not spawned"); } });
+  assert.equal(
+    worker.requestTimeoutMs,
+    45_000,
+    "20s killed healthy readers 12 times in 5,310 polls while WeChat was writing",
+  );
 });

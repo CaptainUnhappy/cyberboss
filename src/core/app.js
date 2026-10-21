@@ -601,6 +601,7 @@ class CyberbossApp {
     this.wechatDbWorker = new WechatDbWorker({
       pythonCommand: this.config.wechatDbPythonCommand,
       scriptPath: this.config.wechatDbReaderScript,
+      requestTimeoutMs: this.config.wechatDbReaderTimeoutMs,
       env: {
         CYBERBOSS_WECHAT_DB_KEY: this.config.wechatDbKey,
         CYBERBOSS_WECHAT_DB_DIR: this.config.wechatDbDataDir,
