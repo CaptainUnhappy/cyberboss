@@ -10,13 +10,14 @@ const { loadSyncBuffer, saveSyncBuffer } = require("./sync-buffer-store");
 const { loadWeixinConfig, saveWeixinConfig, DEFAULT_MIN_WEIXIN_CHUNK } = require("./config-store");
 const { sendWeFlowUiaImage, sendWeFlowUiaText } = require("../../../integrations/weflow-outbound");
 const { sendWeChatCuaText } = require("../../../integrations/wechat-cua/outbound");
-const { sendWeChatBridgeText } = require("../../../integrations/wechat-bridge/outbound");
+const { sendWeChatBridgeText, sendWeChatBridgeFile, sendWeChatBridgeImage } = require("../../../integrations/wechat-bridge/outbound");
+const { isRecipientId } = require("../../../integrations/wechat-bridge/client");
+const { assertTargetAllowed } = require("../../../core/target-denylist");
 
 const LONG_POLL_TIMEOUT_MS = 35_000;
 const MAX_WEIXIN_CHUNK = 4000;
 const SEND_MESSAGE_CHUNK_INTERVAL_MS = 350;
 const WEIXIN_MAX_DELIVERY_MESSAGES = 10;
-const PROGRESS_MESSAGE_PREFIX = "【进度】 ";
 
 function createWeixinChannelAdapter(config, { weflowMessageLedger = null } = {}) {
   let selectedAccount = null;
@@ -84,21 +85,37 @@ function createWeixinChannelAdapter(config, { weflowMessageLedger = null } = {})
     if (!content.trim()) {
       return undefined;
     }
+    // The ONE gate every outbound send passes through: the CUA writer, the injected bridge,
+    // the legacy UIA path and the official API all sit below this line. A denied target
+    // (`CYBERBOSS_WECHAT_DENY_TARGETS`, see core/target-denylist.js) is refused before any of
+    // them gets a chance to re-address the message - nothing is typed, clicked or written.
+    // 2026-10-16: this is what keeps a fallback (e.g. `BRIDGE_BAD_RECIPIENT -> Cua`) from
+    // quietly operating an account the operator took out of the service.
+    assertTargetAllowed({
+      target: [userId, weflowTalker, weflowContact, weflowExactContact ? weflowContact : ""],
+      denylist: config?.wechatDenyTargets,
+      what: "send to",
+    });
     // Backend selection: CYBERBOSS_WECHAT_SEND_BACKEND=bridge makes the injected bridge the
     // driver for every DESKTOP send (no composer, no window activation). The choice is about
     // *how* we talk to the local client, not *what* is being sent, so the desktop providers
-    // ("wechat-cua" / "wechat-db") are re-routed as well - several callers pass them explicitly
-    // (inbound acks from the db inbox, the check-in poller) and would otherwise keep driving the
-    // UI. Any other provider is left exactly as the caller requested.
+    // ("wechat-cua" / "wechat-db" / "weflow-uia") are re-routed as well - several callers pass
+    // them explicitly (inbound acks from the db inbox, the check-in poller) and would otherwise
+    // keep driving the UI. Any other provider is left exactly as the caller requested.
+    //
+    // `weflow-uia` is in that set for the post-2026-10-16 shape: with CUA switched off, every
+    // local writer decision falls back to `weflow-uia` (inbound-turn's resolveReplyProvider,
+    // app.js's localProvider) - but the WeFlow UIA bridge is retired, so leaving it out sent
+    // those replies at a dead RPC endpoint instead of the bridge that actually writes.
     const requestedBackend = String(process.env.CYBERBOSS_WECHAT_SEND_BACKEND || "").trim().toLowerCase();
     const bridgeBackend = requestedBackend === "bridge";
-    const desktopProvider = provider === "wechat-cua" || provider === "wechat-db" || provider === "";
+    const desktopProvider = provider === "wechat-cua" || provider === "wechat-db"
+      || provider === "weflow-uia" || provider === "";
     const effectiveProvider = bridgeBackend && desktopProvider ? "wechat-bridge" : provider;
     const sendChunks = buildWeixinDeliveryChunks({
       text: content,
       preserveBlock,
       minChunk: minWeixinChunk,
-      messageKind,
     });
     let lastResult;
     for (let index = 0; index < sendChunks.length; index += 1) {
@@ -351,6 +368,32 @@ function createWeixinChannelAdapter(config, { weflowMessageLedger = null } = {})
       idempotencyKey = "",
       sha256 = "",
     }) {
+      // Personal-account files. Until now the only upload path was the iLink CDN, which cannot
+      // address a `wxid_…` conversation at all - a file for the operator's own chat simply had
+      // nowhere to go. With the injected bridge selected as the send backend, an id-shaped
+      // recipient goes through the client's own send routine (`/api/sendFileMsg`), which writes
+      // the same appmsg a manual "send file" does and needs no window, composer or foreground.
+      //
+      // Pictures take their own endpoint (/api/sendImagesMsg): the client renders a real
+      // picture bubble with the original bytes, while a file send would deliver the image as an
+      // attachment the recipient has to open. Anything that is not an id (an …@im.wechat peer,
+      // a display label) keeps its existing path - the bridge cannot address it and would throw
+      // BRIDGE_BAD_RECIPIENT.
+      // Same deny gate the text path passes: a file is an operation on a target too.
+      assertTargetAllowed({ target: userId, denylist: config?.wechatDenyTargets, what: "send to" });
+      const bridgeFileBackend = String(process.env.CYBERBOSS_WECHAT_SEND_BACKEND || "").trim().toLowerCase() === "bridge";
+      if (bridgeFileBackend && isRecipientId(userId)) {
+        const sendThroughBridge = isImageDelivery(messageKind, filePath)
+          ? sendWeChatBridgeImage
+          : sendWeChatBridgeFile;
+        return sendThroughBridge(config, {
+          filePath,
+          talker: userId,
+          messageKind,
+          idempotencyKey,
+          messageLedger: weflowMessageLedger,
+        });
+      }
       if (provider === "weflow-uia") {
         return sendWeFlowUiaImage(config, {
           filePath,
@@ -507,10 +550,14 @@ async function sendNativeWeixinTextWithLedger({
   }
 }
 
-function buildWeixinDeliveryChunks({ text, preserveBlock = false, minChunk = DEFAULT_MIN_WEIXIN_CHUNK, messageKind = "" } = {}) {
+/**
+ * Outbound text chunks. Progress is a normal bubble now: `messageKind` still
+ * travels with the payload for the ledger and the reply-obligation rules, but it
+ * no longer decorates the text with a prefix.
+ */
+function buildWeixinDeliveryChunks({ text, preserveBlock = false, minChunk = DEFAULT_MIN_WEIXIN_CHUNK } = {}) {
   const normalizedContent = normalizeWeixinReplyText(text);
-  const prefix = normalizeMessageKind(messageKind) === "progress" ? PROGRESS_MESSAGE_PREFIX : "";
-  const contentLimit = Math.max(1, MAX_WEIXIN_CHUNK - prefix.length);
+  const contentLimit = MAX_WEIXIN_CHUNK;
   const textChunks = preserveBlock ? null : chunkReplyTextForWeixin(normalizedContent, minChunk);
   const rawChunks = preserveBlock
     ? splitUtf8(normalizedContent || "Completed.", contentLimit)
@@ -519,24 +566,7 @@ function buildWeixinDeliveryChunks({ text, preserveBlock = false, minChunk = DEF
       WEIXIN_MAX_DELIVERY_MESSAGES,
       contentLimit
     );
-  return rawChunks.map((chunk) => decorateWeixinDeliveryChunk(
-    finalizeWeixinDeliveryChunk(chunk) || "Completed.",
-    messageKind,
-  ));
-}
-
-function decorateWeixinDeliveryChunk(text, messageKind = "") {
-  const normalized = String(text || "");
-  if (normalizeMessageKind(messageKind) !== "progress") {
-    return normalized;
-  }
-  return normalized.startsWith(PROGRESS_MESSAGE_PREFIX.trim())
-    ? normalized
-    : `${PROGRESS_MESSAGE_PREFIX}${normalized}`;
-}
-
-function normalizeMessageKind(value) {
-  return typeof value === "string" ? value.trim().toLowerCase() : "";
+  return rawChunks.map((chunk) => finalizeWeixinDeliveryChunk(chunk) || "Completed.");
 }
 
 function coalesceNaturalChunks(chunks, maxLength, targetLength) {
@@ -736,6 +766,21 @@ function normalizeLineEndings(text) {
   return String(text || "").replace(/\r\n/g, "\n");
 }
 
+const IMAGE_FILE_EXT = /\.(?:jpe?g|png|gif|webp|bmp|heic)$/i;
+
+/**
+ * Is this `sendFile` call really a picture?
+ *
+ * `generated_image` is the reply lifecycle's own marker; the extension check covers callers that
+ * pass a plain path (the star guide, an operator-supplied picture). Kept next to the routing
+ * decision so "why did this image go out as a file" is answerable in one place.
+ */
+function isImageDelivery(messageKind, filePath) {
+  const kind = String(messageKind || "").trim().toLowerCase();
+  if (kind === "generated_image" || kind === "image") return true;
+  return IMAGE_FILE_EXT.test(String(filePath || "").trim());
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -747,7 +792,6 @@ module.exports = {
   normalizeWeixinReplyText,
   finalizeWeixinDeliveryChunk,
   buildWeixinDeliveryChunks,
-  decorateWeixinDeliveryChunk,
   stripChunkTailChineseFullStops,
   chunkReplyText,
   chunkReplyTextForWeixin,
@@ -759,4 +803,5 @@ module.exports = {
   collectStreamingBoundaries,
   findBoundaryPunctuationEnd,
   trimOuterBlankLines,
+  isImageDelivery,
 };

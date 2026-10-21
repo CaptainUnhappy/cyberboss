@@ -504,7 +504,36 @@ function findWeChatWindow(session = new CuaSession()) {
   // `app_name` (and the legacy CLI transport) leave this list empty, in which case the
   // old title-only rule stands - weaker, but never worse than what shipped before.
   const byApp = byTitle.filter(isWeChatClientWindow);
-  const pool = byApp.length > 0 ? byApp : byTitle;
+  let pool = byApp.length > 0 ? byApp : byTitle;
+  // More than one client PROCESS means more than one ACCOUNT, and a window record names no
+  // account: on this desktop Ally (wxid_ty69l7hjiqt012) and Azzy (wxid_s3178hwvzsl922) are
+  // the same `Weixin.exe`, so `isWeChatClientWindow` cannot tell them apart and the scorer /
+  // area fallback below would be picking an account by coin flip. Measured 2026-10-16: that
+  // is how the driver ended up typing into the instance whose chat list has no "Ally" row
+  // (`no conversation row matching "Ally" in the chat list` in the canary receipts).
+  //
+  // So: refuse. Driving the wrong account is worse than not driving anything, and the point
+  // of this module is to be a writer, not a guesser. The way through is an explicit
+  // `CYBERBOSS_CUA_WINDOW_PID` pin - the operator knows which pid is which client
+  // (`scripts/cua-wechat-selftest.js --json` lists them).
+  const poolPids = [...new Set(pool.map((w) => String(w.pid)))];
+  if (poolPids.length > 1) {
+    const pinned = Number.parseInt(String(process.env.CYBERBOSS_CUA_WINDOW_PID || "").trim(), 10);
+    const pinnedPool = Number.isSafeInteger(pinned) ? pool.filter((w) => Number(w.pid) === pinned) : [];
+    if (pinnedPool.length === 0) {
+      const error = new Error(
+        `refusing to pick between ${poolPids.length} WeChat client processes: a window does not say which `
+        + "account is logged into it, so any pick could drive the wrong account. Candidates: "
+        + pool.map((w) => `pid=${w.pid} title=${JSON.stringify(String(w.title || ""))}`).join(", ")
+        + "; set CYBERBOSS_CUA_WINDOW_PID to the intended client's pid to choose deliberately",
+      );
+      error.code = "CUA_WINDOW_AMBIGUOUS";
+      // Nothing has been typed anywhere, and no retry can disambiguate two live clients.
+      error.deliveryUncertain = false;
+      throw error;
+    }
+    pool = pinnedPool;
+  }
   const area = (w) => (w.bounds ? w.bounds.width * w.bounds.height : (w.width || 0) * (w.height || 0));
   const scored = pool.map((w) => ({ w, score: chatWindowScore(session, w) }));
   const structural = scored.filter((item) => item.score > 0).sort((a, b) => b.score - a.score)[0];
@@ -657,6 +686,34 @@ function typeInto(session, target, box, text, mode) {
 }
 
 /**
+ * Write `text` into the composer WITHOUT ever pressing Return.
+ *
+ * `type_text` is a SendInput keystroke stream, so every "\n" inside it is a real Enter
+ * keypress - and Enter is what WeChat uses to SEND. A multi-paragraph reply therefore
+ * left the conversation as one message per line, with the blank lines dropped as empty
+ * sends, and the composer holding only the final line. Measured 2026-10-14 with a
+ * 6-line probe to 文件传输助手: the box ended up holding "PROBE-LINE-6", and the DB
+ * showed the middle lines as separate rows.
+ *
+ * Text that contains a line break goes in through the clipboard instead
+ * (CF_UNICODETEXT + Ctrl+V, the same two steps `media.js` uses for attachments), which
+ * keeps every newline inside ONE message. The price is focus: paste only works in the
+ * foreground, so a multi-line reply costs one foreground moment.
+ */
+function writeInto(session, target, box, text, mode) {
+  if (!String(text).includes("\n")) {
+    return typeInto(session, target, box, text, mode);
+  }
+  const clipped = session.call("clipboard_write", { text: String(text) });
+  if (clipped?.__failed || clipped?.supported === false) {
+    // Clipboard refused: fall back to the keystroke stream rather than sending nothing.
+    return typeInto(session, target, box, text, mode);
+  }
+  sleep(200);
+  return session.call("hotkey", { ...toTarget(target), keys: ["ctrl", "v"], delivery_mode: "foreground" });
+}
+
+/**
  * Bring the window back if Windows has it minimized.
  *
  * A minimized window is not writable: the driver refuses foreground delivery with
@@ -752,6 +809,62 @@ function forgetLeftover(chatLabel) {
 }
 
 /**
+ * Which keystroke SENDS a message in this client.
+ *
+ * WeChat sends on `enter` by default, but it can be configured to need `ctrl+enter` - and the
+ * operator switched this client that way on 2026-10-14 ("单回车则为换行，发送改成 ctrl+enter").
+ * That single setting changes both halves of the ladder below:
+ *
+ *   * a bare Return no longer sends; it INSERTS A NEWLINE, so every rung that used to deliver
+ *     "Return" would leave the reply sitting in the composer (which is exactly how the input box
+ *     piles up leftovers), and
+ *   * the send rung has to deliver the chord instead.
+ *
+ * The chord is therefore read from one place (`CYBERBOSS_CUA_SEND_CHORD`, or the caller's own
+ * `sendChord`) and used by every "deliver Return" rung. Measured 2026-10-14: with `ctrl+enter`
+ * configured, `WM_KEYDOWN VK_RETURN` alone (the old zero-foreground rung) appended a newline and
+ * sent nothing - and the rung's own "the composer changed" check called that a success, so the
+ * text stayed behind as a draft while the ladder reported a send.
+ *
+ * The default is WeChat's factory setting (`enter`), so an unconfigured deployment keeps the
+ * behaviour it had; this deployment sets the variable in `.env`.
+ */
+function parseSendChord(value) {
+  const parts = String(value ?? "").trim().toLowerCase().split("+").map((item) => item.trim()).filter(Boolean);
+  const key = parts.pop() || "enter";
+  const modifiers = [];
+  for (const part of parts) {
+    const normalized = part === "control" ? "ctrl" : part;
+    if (!["ctrl", "shift", "alt", "win"].includes(normalized)) {
+      throw new Error(`CYBERBOSS_CUA_SEND_CHORD has an unknown modifier ${JSON.stringify(part)}`);
+    }
+    if (!modifiers.includes(normalized)) modifiers.push(normalized);
+  }
+  const normalizedKey = key === "enter" ? "return" : key;
+  return {
+    key: normalizedKey,
+    modifiers,
+    // The vocabulary the driver's `hotkey` tool uses.
+    hotkeyKeys: [...modifiers, key],
+    plainReturn: normalizedKey === "return" && modifiers.length === 0,
+    label: [...modifiers, key].join("+"),
+  };
+}
+
+/** The chord in force for this call: the caller's own, else the configured one. */
+function resolveSendChord(override) {
+  if (override) {
+    return typeof override === "string" ? parseSendChord(override) : override;
+  }
+  return parseSendChord(process.env.CYBERBOSS_CUA_SEND_CHORD || "enter");
+}
+
+/** Does the composer still hold `text` (a trailing break does not count - see `sendVerdict`)? */
+function composerHoldsText(value, text) {
+  return String(value ?? "").replace(/[\r\n]+$/, "") === text;
+}
+
+/**
  * Send one text message to `chatLabel`.
  *
  * @returns {{ok: boolean, verify: string, steps: object[]}}
@@ -785,12 +898,22 @@ const WINDOW_MESSAGE_HELPER = process.env.CUA_WINDOW_MESSAGE_HELPER
   || path.join(__dirname, "..", "..", "..", "scripts", "windows", "sendmessage-key.ps1");
 const WINDOW_MESSAGE_DISABLED = /^(off|0|false)$/i.test(process.env.CYBERBOSS_CUA_WINDOW_MESSAGE || "");
 
-function defaultSendReturnViaWindowMessage(pid) {
+function defaultSendReturnViaWindowMessage(pid, { modifiers = [] } = {}) {
   try {
-    const out = execFileSync("powershell.exe", [
+    const args = [
       "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
       "-File", WINDOW_MESSAGE_HELPER, "-TargetPid", String(pid), "-Vk", "13",
-    ], { encoding: "utf8", windowsHide: true, timeout: 20000 });
+    ];
+    if (modifiers.length) {
+      // The chord the client is configured to send with. Sent as one synchronous
+      // window-message sequence (VK_CONTROL down, Return down/up, VK_CONTROL up): a bare
+      // Return on a Ctrl+Enter client inserts a newline instead of sending (measured
+      // 2026-10-14), so without this the rung leaves the reply in the composer.
+      args.push("-Modifiers", modifiers.join(","));
+    }
+    const out = execFileSync("powershell.exe", args, {
+      encoding: "utf8", windowsHide: true, timeout: 20000,
+    });
     const text = String(out).trim();
     return { ok: true, output: text, wechatForeground: /wechat_foreground=True/.test(text) };
   } catch (error) {
@@ -808,7 +931,8 @@ function windowMessageRung(result) {
   };
 }
 
-function sendMessage(target, chatLabel, text, { session = new CuaSession(), settleMs = 1800, requireForegroundType = false, allowForegroundSwitch = true } = {}) {
+function sendMessage(target, chatLabel, text, { session = new CuaSession(), settleMs = 1800, requireForegroundType = false, allowForegroundSwitch = true, sendChord = null } = {}) {
+  const chord = resolveSendChord(sendChord);
   const steps = [];
   // Every step carries its own wall-clock offset: without it, a 7-second send looks
   // like one opaque number and the only way to find the cost is to guess (which is
@@ -903,7 +1027,7 @@ function sendMessage(target, chatLabel, text, { session = new CuaSession(), sett
     if (!conv.box) throw new Error("the message box disappeared while clearing our own unsent text");
   }
 
-  let typed = typeInto(session, target, conv.box, text, requireForegroundType ? "foreground" : "background");
+  let typed = writeInto(session, target, conv.box, text, requireForegroundType ? "foreground" : "background");
   let firstAttempt = null;
   // A settle, not a wait for the text to travel: the UIA write is confirmed
   // synchronously (`effect: confirmed` + `value_readback`), so every millisecond here
@@ -946,12 +1070,12 @@ function sendMessage(target, chatLabel, text, { session = new CuaSession(), sett
       }
       conv = currentConversation(session, target);
       if (conv.box) {
-        typed = typeInto(session, target, conv.box, text, "foreground");
+        typed = writeInto(session, target, conv.box, text, "foreground");
         sleep(250);
         conv = currentConversation(session, target);
       }
     } else if (conv.box) {
-      typed = typeInto(session, target, conv.box, text, "foreground");
+      typed = writeInto(session, target, conv.box, text, "foreground");
       sleep(250);
       conv = currentConversation(session, target);
     }
@@ -1008,33 +1132,40 @@ function sendMessage(target, chatLabel, text, { session = new CuaSession(), sett
    *   type_text "\n" (foreground)    SendInput of one newline: sends, 146ms per call,
    *                                  and WeChat held the foreground for 125ms.
    *
-   * So the newline is primary, the button is the retry route for a client whose Enter
-   * does not send (WeChat can be configured to need Ctrl+Enter, in which case the box
-   * keeps the text and `send-again` walks this ladder with the newline skipped), and
-   * the mode-less press is never used because "reported sent, still in the box" is the
-   * worst of the four.
+   * So the chord is primary (a window message for the zero-foreground case, a real
+   * `hotkey` when the window message is swallowed), the button is the route that works
+   * whatever the keystroke setting is, and the mode-less press is never used because
+   * "reported sent, still in the box" is the worst of the four.
+   *
+   * The bare-newline rung (`type_text "\n"`) exists only for a client configured to send
+   * on Enter: on a Ctrl+Enter client a Return is a NEWLINE, so typing one would append a
+   * break to the composer and send nothing (measured 2026-10-14).
    */
   function deliverReturn(snapshotForButton, { skipNewline = false, skipWindowMessage = false } = {}) {
     const box = elements(snapshotForButton).find(isEdit);
 
-    // Zero-foreground rung first. A synchronous WM_KEYDOWN reaches Qt's own focused
-    // widget without the window being foreground (measured 2026-10-12: composer
-    // emptied, wire observer saw the exact text, GetForegroundWindow was elsewhere).
+    // Zero-foreground rung first, and only for a client whose Enter sends.
     //
-    // "The helper ran" is NOT evidence that the message went out: with the window
-    // minimized or the composer not holding Qt's focus, WeChat swallows the key.
-    // Measured 2026-10-12 on the live channel: the ack "处理中" was typed, this rung
-    // reported success, the foreground rungs were skipped, and the text stayed in a
-    // real conversation as a draft. So the composer is the judge here too - the rung
-    // only counts when the text it was told to send is gone.
-    if (!WINDOW_MESSAGE_DISABLED && !skipWindowMessage) {
+    // A synchronous WM_KEYDOWN reaches Qt's own focused widget without the window being
+    // foreground (measured 2026-10-12: composer emptied, wire observer saw the exact text,
+    // GetForegroundWindow was elsewhere) - but ONLY for a bare Return. Qt computes a key
+    // event's modifiers from the keyboard state, not from the messages it receives, so a
+    // message-level `VK_CONTROL` down does not turn the Return into Ctrl+Enter. Measured live
+    // on 2026-10-14 with this client configured to Ctrl+Enter: the helper reported success
+    // (`vk=13 modifiers=ctrl`), the composer gained a newline, and nothing was sent. That is
+    // worse than useless - it edits the message it was supposed to send - so on a chord with
+    // modifiers the ladder starts at the rung that can actually deliver it.
+    if (!WINDOW_MESSAGE_DISABLED && !skipWindowMessage && chord.plainReturn) {
       const deliver = typeof session.sendReturnViaWindowMessage === "function"
         ? session.sendReturnViaWindowMessage
         : defaultSendReturnViaWindowMessage;
-      const viaWindow = deliver(target.pid);
+      const viaWindow = deliver(target.pid, { modifiers: chord.modifiers });
       if (viaWindow && viaWindow.ok) {
         const probe = currentConversation(session, target);
-        if (String(probe.box?.value ?? "") !== text) {
+        // "The composer changed" is not enough: on a Ctrl+Enter client a bare Return
+        // APPENDS A NEWLINE, which changes the value while sending nothing. The rung
+        // counts only when the box no longer holds our text.
+        if (!composerHoldsText(probe.box?.value, text)) {
           return { via: "background-window-message", res: windowMessageRung(viaWindow) };
         }
         // Swallowed by a minimized/unfocused window: fall through to the rungs that
@@ -1043,10 +1174,22 @@ function sendMessage(target, chatLabel, text, { session = new CuaSession(), sett
       // A helper that could not even run (missing script, no PowerShell, no window)
       // is not a reason to give up either: same fall-through.
     }
-    // The newline is one rung, and a refusal is reported as-is so the caller retries
-    // it from a NEW snapshot (dead tokens kill the button rung too, so falling through
-    // inside this call would only burn the retry).
-    if (!skipNewline && box) {
+    // A real chord, delivered through the driver: `hotkey` does the SendInput +
+    // brief-foreground-swap dance the driver documents, so it costs one foreground
+    // moment and it is the rung that works when a window message is ignored. It is
+    // deliberately ahead of the button click because a reply is one call, not two
+    // (each call re-reads the window and invalidates the composer token).
+    if (chord.modifiers.length && typeof session.call === "function") {
+      const res = session.call("hotkey", {
+        ...toTarget(target), keys: chord.hotkeyKeys, delivery_mode: "foreground",
+      });
+      const probe = currentConversation(session, target);
+      if (!composerHoldsText(probe.box?.value, text)) {
+        return { via: `foreground-hotkey:${chord.label}`, res };
+      }
+    }
+    // The newline rung, only for a client whose Enter sends.
+    if (!skipNewline && box && chord.plainReturn) {
       return {
         via: "foreground-newline",
         res: session.call("type_text", {
@@ -1073,7 +1216,11 @@ function sendMessage(target, chatLabel, text, { session = new CuaSession(), sett
     return {
       via: "foreground-return",
       res: session.call("press_key", {
-        ...toTarget(target), element_token: box?.element_token, key: "return", delivery_mode: "foreground",
+        ...toTarget(target),
+        element_token: box?.element_token,
+        key: "return",
+        ...(chord.modifiers.length ? { modifiers: chord.modifiers } : {}),
+        delivery_mode: "foreground",
       }),
     };
   }
@@ -1166,6 +1313,31 @@ function sendMessage(target, chatLabel, text, { session = new CuaSession(), sett
   } else {
     rememberLeftover(chatLabel, text);
   }
+  // A send that ends with our text still in the box must not LEAVE it there.
+  //
+  // The operator's 2026-10-14 report has this as its third item ("清理输入框中多余消息"), and the
+  // mechanism is the one measured the same day: on a client configured to send with Ctrl+Enter a
+  // bare Return is a newline, so every failed rung appends a break or leaves the whole reply
+  // behind. Nothing is lost by clearing it - the caller still gets `certainNotSent: true` and
+  // retries the reply - while a box that keeps our text is what makes the NEXT send refuse to
+  // type over it ("the message box already holds unsent text").
+  let leftoverCleared = false;
+  if (!ok && verdict.boxHoldsText) {
+    const current = currentConversation(session, target);
+    const box = current.box;
+    if (box && composerHoldsText(box.value, text)) {
+      const res = session.call("set_value", { ...toTarget(target), element_token: box.element_token, value: "" });
+      const after = currentConversation(session, target);
+      leftoverCleared = !String(after.box?.value ?? "");
+      pushStep({
+        step: "clear-unsent-text",
+        text: text.slice(0, 60),
+        outcome: outcome(res),
+        cleared: leftoverCleared,
+      });
+      if (leftoverCleared) forgetLeftover(chatLabel);
+    }
+  }
   return {
     ok,
     // `verified` is the STRONGER claim (the preview row showed our text); `ok` only says
@@ -1178,6 +1350,9 @@ function sendMessage(target, chatLabel, text, { session = new CuaSession(), sett
     // calls it uncertain, and drops the reply instead of retrying it - measured twice on
     // 2026-10-02 (`failed / delivery_uncertain`, user got nothing, and no log line).
     certainNotSent: verdict.boxHoldsText === true,
+    // True when an unconfirmed send's text was removed from the composer again, i.e. the
+    // input box the operator looks at is left clean (and `certainNotSent` stays true).
+    leftoverCleared,
     verify: verdict.seen ? `preview row: ${JSON.stringify(verdict.seen.slice(0, 60))}` : "the text never appeared in any preview row",
     steps,
   };
@@ -1375,4 +1550,7 @@ module.exports = {
   isWindowMinimized,
   labelOf,
   elements,
+  // The send chord, for tests and for callers that want to reason about it explicitly.
+  parseSendChord,
+  composerHoldsText,
 };

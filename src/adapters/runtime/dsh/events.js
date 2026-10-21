@@ -73,6 +73,12 @@ function describeToolCall(block) {
   return parts.join(": ");
 }
 
+/** The human sentence a tool call carries, when the model supplies one. */
+function extractToolDescription(block) {
+  const args = parseToolArguments(block?.arguments);
+  return normalizeText(args?.description);
+}
+
 function approvalOutcomeToDecision(outcome) {
   const normalized = normalizeText(outcome).toLowerCase();
   if (normalized === "allowed-once") return "approved";
@@ -128,6 +134,28 @@ function mapDshSessionEvent(params, context = {}) {
     const events = [];
     const message = data?.message;
     const toolCalls = listAssistantToolCalls(message);
+    const text = extractAssistantText(message);
+    // Order matters for the chat: when one step both narrates and calls a tool,
+    // the sentence is what the user should see first. Emitting the tool event
+    // first made the fallback progress line land in front of the model's own
+    // explanation - the same step said twice, in the wrong voice.
+    if (text) {
+      events.push({
+        type: "runtime.reply.completed",
+        payload: {
+          threadId,
+          turnId,
+          itemId: normalizeText(message?.id),
+          text,
+          // DSH has no Codex-style `phase` field, so it is derived: a message that
+          // also asks for a tool call cannot be the final answer - the turn
+          // continues past it, so its text is an interim note. Cyberboss renders
+          // commentary as a normal progress bubble and never lets it close the
+          // reply obligation, which is the same shape Codex already produces.
+          phase: toolCalls.length > 0 ? "commentary" : "final_answer",
+        },
+      });
+    }
     for (const block of toolCalls) {
       const callId = normalizeText(block.id);
       if (context.pendingToolCalls && callId) {
@@ -141,24 +169,7 @@ function mapDshSessionEvent(params, context = {}) {
           itemId: callId,
           toolType: normalizeText(block.name),
           command: describeToolCall(block),
-        },
-      });
-    }
-    const text = extractAssistantText(message);
-    if (text) {
-      events.push({
-        type: "runtime.reply.completed",
-        payload: {
-          threadId,
-          turnId,
-          itemId: normalizeText(message?.id),
-          text,
-          // DSH has no Codex-style `phase` field, so it is derived: a message that
-          // also asks for a tool call cannot be the final answer - the turn
-          // continues past it, so its text is an interim note. Cyberboss renders
-          // commentary as a 【进度】 message and never lets it close the reply
-          // obligation, which is the same shape Codex already produces.
-          phase: toolCalls.length > 0 ? "commentary" : "final_answer",
+          toolDescription: extractToolDescription(block),
         },
       });
     }
@@ -182,6 +193,7 @@ function mapDshSessionEvent(params, context = {}) {
         itemId: callId,
         toolType: normalizeText(data?.name),
         command: describeToolCall({ name: data?.name, arguments: data?.arguments }),
+        toolDescription: extractToolDescription({ arguments: data?.arguments }),
       },
     }];
   }
@@ -266,6 +278,7 @@ module.exports = {
   extractAssistantText,
   listAssistantToolCalls,
   describeToolCall,
+  extractToolDescription,
   parseToolArguments,
   approvalOutcomeToDecision,
   buildCommandTokens,

@@ -425,6 +425,12 @@ function test_our_own_unsent_leftover_is_cleared_before_the_next_attempt() {
   // Measured live on 2026-10-01: a refused `press_key` left the bot's own text in
   // the composer. Without this, every later send would either glue itself to that
   // text or refuse forever, and the bot would be mute with no way back.
+  //
+  // 2026-10-14: the clear now happens at the END of the failed attempt instead of at the
+  // start of the next one, because the operator's third complaint was exactly that failed
+  // sends leave text behind ("清理输入框中多余消息"). The next attempt therefore opens on a
+  // clean box; the recorded leftover still exists as the recovery path for a process that
+  // died before it could clear (see `test_text_that_landed_is_remembered_before_the_send_is_attempted`).
   const text = "LEFTOVER-RECOVERY";
   const { session, calls } = fakeDriver([
     // Attempt 1: the write lands, the press is refused twice, the text stays unsent.
@@ -439,11 +445,12 @@ function test_our_own_unsent_leftover_is_cleared_before_the_next_attempt() {
     // foreground press - refused as well, so the text really does stay unsent.
     { tool: "press_key", reply: staleToken() },
     { tool: "get_window_state", reply: snapshot([row("文件传输助手"), box("文件传输助手", text, "tok-box-2"), searchBox()]) },
-    // Attempt 2: the same text is recognised as OURS, cleared, and sent. The opening
-    // read already shows the leftover, because that read now carries the composer.
-    { tool: "get_window_state", reply: snapshot([row("文件传输助手"), box("文件传输助手", text, "tok-box-3"), searchBox()]) },
+    // ... and the attempt ends by clearing its own text out of the composer.
+    { tool: "get_window_state", reply: snapshot([row("文件传输助手"), box("文件传输助手", text, "tok-box-2"), searchBox()]) },
     { tool: "set_value", reply: { route: "accessibility", effect: "confirmed" } },
-    { tool: "get_window_state", reply: snapshot([row("文件传输助手"), box("文件传输助手", "", "tok-box-4"), searchBox()]) },
+    { tool: "get_window_state", reply: snapshot([row("文件传输助手"), box("文件传输助手", "", "tok-box-3"), searchBox()]) },
+    // Attempt 2: a clean box, so there is nothing to clear and nothing to refuse.
+    { tool: "get_window_state", reply: snapshot([row("文件传输助手"), box("文件传输助手", "", "tok-box-3"), searchBox()]) },
     { tool: "type_text", reply: { route: "accessibility", effect: "confirmed" } },
     { tool: "get_window_state", reply: snapshot([row("文件传输助手"), box("文件传输助手", text, "tok-box-4"), searchBox()]) },
     { tool: "type_text", reply: { route: "synthetic_events", effect: "unverifiable" } },
@@ -453,17 +460,19 @@ function test_our_own_unsent_leftover_is_cleared_before_the_next_attempt() {
   const first = sendMessage(TARGET, "文件传输助手", text, { session });
   assert.strictEqual(first.ok, false, "a send whose press was refused is not a success");
   assert.match(first.verify, /never appeared/);
-
-  const second = sendMessage(TARGET, "文件传输助手", text, { session });
-  const cleared = second.steps.find((s) => s.step === "clear-leftover");
-  assert.ok(cleared, "our own unsent text must be cleared before typing again");
-  assert.strictEqual(cleared.text, text);
+  assert.strictEqual(first.leftoverCleared, true, "the failed attempt must leave the composer clean");
+  const cleanup = first.steps.find((step) => step.step === "clear-unsent-text");
+  assert.ok(cleanup, "the failed attempt clears the text it could not send");
   const sets = calls.filter((c) => c.tool === "set_value");
   assert.strictEqual(sets.length, 1);
   assert.strictEqual(sets[0].args.value, "", "clearing means setting the box to empty");
-  assert.strictEqual(sets[0].args.element_token, "tok-box-3", "the clear uses a token from the current snapshot");
+  assert.strictEqual(sets[0].args.element_token, "tok-box-2", "the clear uses a token from the current snapshot");
+
+  const second = sendMessage(TARGET, "文件传输助手", text, { session });
   assert.strictEqual(second.ok, true, `expected the second attempt to send, got ${second.verify}`);
-  console.log("ok   the bot's own unsent text is cleared on the next attempt, and the send then succeeds");
+  assert.strictEqual(second.steps.some((step) => step.step === "clear-leftover"), false,
+    "there is no leftover left to clear");
+  console.log("ok   a failed send clears its own text, and the next attempt starts clean");
 }
 
 function test_a_refused_write_is_retried_from_a_new_snapshot() {

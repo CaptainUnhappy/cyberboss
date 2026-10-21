@@ -4305,6 +4305,109 @@ test("Cyberboss routes an unmatched same-account outgoing row as a manual contro
   assert.match(received[0].text, /从手机继续处理这个任务/);
 });
 
+test("Cyberboss routes a [test] drill's reply to the bot's own same-account chat", async () => {
+  // The marker already moves a drill's CONTEXT into `test-session`, so no real conversation's
+  // history is polluted. Delivery used to stay on the chat the marker arrived in, which is the
+  // other half of the same problem: a drill that answers inside 柳毓琳's window prints a
+  // fabricated exchange in front of the peer. The operator's rule (2026-09-18, restated
+  // 2026-10-14) is that a self-test runs against the bot's own 同号 conversation and is
+  // verified there.
+  const received = [];
+  const appLike = {
+    activeAccountId: "account-1",
+    config: {
+      stateDir: createTempDir(),
+      workspaceId: "default",
+      weflowInboxChat: "wxid_main",
+      weflowInboxDisplayName: "yourself",
+      wechatCuaEnabled: true,
+      wechatSelfChat: "wxid_self",
+      wechatSelfChatLabel: "Ally",
+    },
+    weflowMessageLedger: {
+      async classifyObservedOutgoing() {
+        return { origin: "peer", matchedBy: "none" };
+      },
+    },
+    resolveWeFlowInboxReplyTarget() {
+      return { userId: "bot-user", contextToken: "ctx-1", provider: "weixin" };
+    },
+    async resolveWeFlowReplySource() {
+      return "azzy";
+    },
+    async handlePreparedMessage(normalized) {
+      received.push(normalized);
+    },
+  };
+
+  const accepted = await CyberbossApp.prototype.handleWeFlowInboxMessage.call(
+    appLike,
+    normalizeWeFlowMessage(detail({
+      localId: 91,
+      serverId: "drill-91",
+      content: "[test] 这是一条演练，请简短回复",
+      parsedContent: "[test] 这是一条演练，请简短回复",
+    })),
+    { chat: "柳毓琳", chatUsername: "柳毓琳", chatTalker: "wxid_peer" }
+  );
+
+  assert.equal(accepted, true);
+  assert.equal(received.length, 1);
+  assert.equal(received[0].senderId, "Ally", "the reply is addressed to the same-account chat");
+  assert.equal(received[0].chatId, "weflow:Ally");
+  assert.equal(received[0].sessionScope, "test-session", "the drill keeps its reserved context");
+  assert.match(received[0].text, /\[test\] 这是一条演练/);
+  assert.match(received[0].text, /同号会话「Ally」/, "the turn says where its answer will be delivered");
+});
+
+test("Cyberboss answers an ordinary message in the chat it arrived in", async () => {
+  // The control for the test above: without the marker the route is untouched.
+  const received = [];
+  const appLike = {
+    activeAccountId: "account-1",
+    config: {
+      stateDir: createTempDir(),
+      workspaceId: "default",
+      weflowInboxChat: "wxid_main",
+      weflowInboxDisplayName: "yourself",
+      wechatCuaEnabled: true,
+      wechatSelfChat: "wxid_self",
+      wechatSelfChatLabel: "Ally",
+    },
+    weflowMessageLedger: {
+      async classifyObservedOutgoing() {
+        return { origin: "peer", matchedBy: "none" };
+      },
+    },
+    resolveWeFlowInboxReplyTarget() {
+      return { userId: "bot-user", contextToken: "ctx-1", provider: "weixin" };
+    },
+    async resolveWeFlowReplySource() {
+      return "azzy";
+    },
+    async handlePreparedMessage(normalized) {
+      received.push(normalized);
+    },
+  };
+
+  const accepted = await CyberbossApp.prototype.handleWeFlowInboxMessage.call(
+    appLike,
+    normalizeWeFlowMessage(detail({
+      localId: 92,
+      serverId: "ordinary-92",
+      content: "普通消息",
+      parsedContent: "普通消息",
+    })),
+    { chat: "柳毓琳", chatUsername: "柳毓琳", chatTalker: "wxid_peer" }
+  );
+
+  assert.equal(accepted, true);
+  assert.equal(received.length, 1);
+  assert.equal(received[0].senderId, "柳毓琳", "an ordinary reply goes back where it came from");
+  assert.equal(received[0].chatId, "weflow:柳毓琳");
+  assert.equal(received[0].sessionScope, "");
+});
+
 test("Cyberboss freezes an azzy WeFlow turn onto the UIA-only reply provider", async () => {
   const received = [];
   const appLike = {

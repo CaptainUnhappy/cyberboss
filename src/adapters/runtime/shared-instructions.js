@@ -50,6 +50,31 @@ function loadWechatInstructions(config = {}) {
 
 const instructionCache = new Map();
 
+/**
+ * Identity of the instructions currently on disk (`mtime:size`).
+ *
+ * The instructions travel in the OPENING turn of a thread and nowhere else, so a thread that
+ * outlives an edit keeps the rules it was born with. Measured 2026-10-19/20: the 美女 thread
+ * (born 2026-10-11) still reasoned "standalone link, no task -> silent" although the file had
+ * carried an explicit exception for that window since 2026-10-14 - the rule change never
+ * reached the running conversation. Adapters compare this key per thread and re-inject when
+ * it moves.
+ */
+function instructionVersionKey(config = {}) {
+  const filePath = typeof config.weixinInstructionsFile === "string"
+    ? config.weixinInstructionsFile.trim()
+    : "";
+  if (!filePath) {
+    return "";
+  }
+  try {
+    const stat = fs.statSync(filePath);
+    return `${Math.round(stat.mtimeMs)}:${stat.size}`;
+  } catch {
+    return "";
+  }
+}
+
 function loadInstructionFile(filePath, config = {}) {
   const normalizedPath = typeof filePath === "string" ? filePath.trim() : "";
   if (!normalizedPath) {
@@ -74,6 +99,7 @@ function loadInstructionFile(filePath, config = {}) {
 module.exports = {
   buildOpeningTurnText,
   buildInstructionRefreshText,
+  instructionVersionKey,
   loadWechatInstructions,
   loadInstructionFile,
 };

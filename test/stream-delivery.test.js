@@ -1474,3 +1474,79 @@ test("an official-channel reply is left on the official channel", async () => {
   assert.equal(sent[0].provider, undefined, "the official channel stays the implicit default");
   assert.equal(sent[0].contextToken, "ctx-im");
 });
+
+test("a turn that spoke and then chose silence is closed instead of left hanging", async () => {
+  // Measured 2026-10-19 in the 美女 window: the opening promise ("好的，我来看一下这个视频")
+  // went out, the final answer was {"action":"silent"}, and the chat ended on the promise with
+  // no summary. Silence is still allowed - it just must not be the last word after the bot spoke.
+  const promised = [];
+  const { sent, streamDelivery } = createHarness({
+    async sendText(payload, successful) {
+      successful.push(payload);
+      return { verified: true, localId: payload.messageKind === "progress" ? "61" : "62" };
+    },
+    async onReplyPromisedSilent(payload) { promised.push(payload); },
+  });
+  streamDelivery.queueReplyTargetForThread("thread-promised-silent", {
+    userId: "user-1",
+    contextToken: "ctx-1",
+    provider: "weflow-uia",
+    replyObligationId: `reply-obligation:${"c".repeat(64)}`,
+  });
+
+  await streamDelivery.handleRuntimeEvent({
+    type: "runtime.turn.started",
+    payload: { threadId: "thread-promised-silent", turnId: "turn-promised-silent" },
+  });
+  await streamDelivery.handleRuntimeEvent({
+    type: "runtime.reply.completed",
+    payload: {
+      threadId: "thread-promised-silent",
+      turnId: "turn-promised-silent",
+      itemId: "progress-1",
+      text: "我先看看这个视频",
+      phase: "commentary",
+    },
+  });
+  await streamDelivery.handleRuntimeEvent({
+    type: "runtime.reply.completed",
+    payload: {
+      threadId: "thread-promised-silent",
+      turnId: "turn-promised-silent",
+      itemId: "final-silent",
+      text: "{\"action\":\"silent\"}",
+      phase: "final_answer",
+    },
+  });
+  await streamDelivery.handleRuntimeEvent({
+    type: "runtime.turn.completed",
+    payload: { threadId: "thread-promised-silent", turnId: "turn-promised-silent" },
+  });
+
+  assert.equal(sent.length, 2, "the progress bubble plus exactly one closing line");
+  assert.equal(sent[0].messageKind, "progress");
+  assert.match(sent[1].text, /这条我先收着/);
+  // The closing line is a plain text send, NOT a reply delivery: the obligation must record
+  // `promised_silent` (the content never came), not `verified`.
+  assert.equal(sent[1].messageKind, undefined);
+  assert.equal(sent[1].idempotencyKey, undefined);
+  assert.deepEqual(promised.map((entry) => entry.closingDelivered), [true]);
+});
+
+test("a silent turn that never spoke keeps its receipt-only semantics", async () => {
+  const { sent, streamDelivery } = createHarness();
+  streamDelivery.queueReplyTargetForThread("thread-quiet-receipt", {
+    userId: "user-1",
+    contextToken: "ctx-1",
+    provider: "weflow-uia",
+  });
+
+  await runCompletedTurn(streamDelivery, {
+    threadId: "thread-quiet-receipt",
+    turnId: "turn-quiet-receipt",
+    itemId: "item-quiet-receipt",
+    text: "{\"action\":\"silent\"}",
+  });
+
+  assert.deepEqual(sent, [], "no promise was made, so nothing has to be closed");
+});

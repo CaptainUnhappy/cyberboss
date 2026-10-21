@@ -27,8 +27,15 @@ const ACP_PROTOCOL_VERSION = 1;
  * the default 60s request timeout would kill any real task. Turns are long by
  * nature (a search or a skill run takes minutes), and the server refuses a second
  * prompt for a session that is busy, so aborting early loses the answer entirely.
+ *
+ * 30 minutes was still too short for the douyin summary pipeline: downloading a
+ * 120 MB clip, running faster-whisper on CPU and writing the summary took 36
+ * minutes on 2026-10-14, the prompt was killed mid-turn, and the chat was left
+ * holding `❌ Request failed dsh request timed out: session/prompt` with no
+ * summary. The budget is therefore one hour by default and tunable through
+ * `CYBERBOSS_DSH_PROMPT_TIMEOUT_MS`.
  */
-const DEFAULT_PROMPT_TIMEOUT_MS = 30 * 60_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 60 * 60_000;
 /** The ACP server identifies itself by this name; there is no version negotiation. */
 const EXPECTED_AGENT_NAME = "deepseek-harness-acp";
 const DEFAULT_CLIENT_INFO = Object.freeze({ name: "cyberboss", version: "0.1.0" });

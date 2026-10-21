@@ -4,11 +4,11 @@ const assert = require("node:assert/strict");
 const { StreamDelivery } = require("../src/core/stream-delivery");
 
 /**
- * 【进度】 used to depend on the model volunteering an interim text block. Codex
- * did that; DSH's model goes straight from reasoning to a tool call, so nothing
- * was ever rendered as progress. Tool events are the one genuinely live signal,
- * so progress is derived from them - throttled, because a multi-step turn raises
- * many.
+ * Progress is no longer a 【进度】 status feed. Model commentary is the primary
+ * source and reaches the user as ordinary bubbles; tool events are a fallback
+ * that speaks in plain Chinese and is bounded so a long turn cannot flood the
+ * chat. These tests pin the cadence, the wording and the separation from the
+ * final answer.
  */
 function createHarness(options = {}) {
   const sent = [];
@@ -32,32 +32,37 @@ function createHarness(options = {}) {
   return { sent, streamDelivery };
 }
 
-function queueTarget(streamDelivery, threadId) {
+function queueTarget(streamDelivery, threadId, extra = {}) {
   streamDelivery.queueReplyTargetForThread(threadId, {
     userId: "user-1",
     contextToken: "ctx-1",
     replyObligationId: `obligation-${threadId}`,
+    ...extra,
   });
 }
 
-async function startTurn(streamDelivery, threadId, turnId) {
+async function startTurn(streamDelivery, threadId, turnId, { ageMs = 10_001 } = {}) {
   await streamDelivery.handleRuntimeEvent({
     type: "runtime.turn.started",
     payload: { threadId, turnId },
   });
-  // The operator's rule puts a 30s quiet window right after 处理中. Most cases here
-  // are about the cadence *after* that window, so the harness starts the turn
-  // "30 seconds ago"; the quiet window itself has its own test below.
   const state = streamDelivery.stateByRunKey?.get(`${threadId}:${turnId}`);
   if (state) {
-    state.turnStartedAtMs = Date.now() - 30_000;
+    state.turnStartedAtMs = Date.now() - ageMs;
   }
 }
 
-async function toolStarted(streamDelivery, { threadId, turnId, itemId, toolType, command }) {
+async function toolStarted(streamDelivery, { threadId, turnId, itemId, toolType, command, toolDescription }) {
   await streamDelivery.handleRuntimeEvent({
     type: "runtime.tool.started",
-    payload: { threadId, turnId, itemId, toolType, command },
+    payload: { threadId, turnId, itemId, toolType, command, toolDescription },
+  });
+}
+
+async function commentary(streamDelivery, { threadId, turnId, itemId, text }) {
+  await streamDelivery.handleRuntimeEvent({
+    type: "runtime.reply.completed",
+    payload: { threadId, turnId, itemId, text, phase: "commentary" },
   });
 }
 
@@ -65,7 +70,94 @@ function progressMessages(sent) {
   return sent.filter((entry) => entry.messageKind === "progress");
 }
 
-test("no progress inside the first 30 seconds after 处理中", async () => {
+function expireToolThrottle(streamDelivery) {
+  for (const state of streamDelivery.stateByRunKey.values()) {
+    state.lastToolProgressAtMs = Date.now() - 20_001;
+  }
+}
+
+test("the first process bubble follows the user's intent, not the tool", async () => {
+  const { sent, streamDelivery } = createHarness({ openingProgressDelayMs: 5 });
+  const threadId = "thread-intent";
+  queueTarget(streamDelivery, threadId, {
+    turnIntent: {
+      kind: "video",
+      opening: "好的，我来看一下这个视频",
+      ongoing: ["还在看这个视频", "视频有点长，我还在整理"],
+    },
+  });
+  await startTurn(streamDelivery, threadId, "turn-intent");
+
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const progress = progressMessages(sent);
+  assert.equal(progress.length, 1);
+  assert.equal(progress[0].text, "好的，我来看一下这个视频");
+
+  // The next tool fallback stays at the task level instead of naming the tool.
+  for (const state of streamDelivery.stateByRunKey.values()) {
+    state.lastToolProgressAtMs = Date.now() - 20_001;
+  }
+  await toolStarted(streamDelivery, {
+    threadId, turnId: "turn-intent", itemId: "call-1", toolType: "pwsh", command: "ffmpeg -i video.mp4",
+  });
+  assert.equal(progressMessages(sent)[1].text, "还在看这个视频");
+});
+
+test("model commentary before the opening timer wins and cancels it", async () => {
+  const { sent, streamDelivery } = createHarness({ openingProgressDelayMs: 20 });
+  const threadId = "thread-intent-commentary";
+  queueTarget(streamDelivery, threadId, {
+    turnIntent: {
+      kind: "video",
+      opening: "好的，我来看一下这个视频",
+      ongoing: ["还在看这个视频"],
+    },
+  });
+  await startTurn(streamDelivery, threadId, "turn-intent-commentary");
+
+  await commentary(streamDelivery, {
+    threadId,
+    turnId: "turn-intent-commentary",
+    itemId: "commentary-1",
+    text: "我先打开这个链接看看。",
+  });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  assert.deepEqual(progressMessages(sent).map((entry) => entry.text), ["我先打开这个链接看看。"]);
+});
+
+test("a model that copies the old tool-log opening is steered back to the task", async () => {
+  const { sent, streamDelivery } = createHarness({ openingProgressDelayMs: 60_000 });
+  const threadId = "thread-intent-copy";
+  queueTarget(streamDelivery, threadId, {
+    turnIntent: {
+      kind: "video",
+      opening: "好的，我来看一下这个视频",
+      ongoing: ["还在看这个视频"],
+    },
+  });
+  await startTurn(streamDelivery, threadId, "turn-intent-copy");
+
+  await commentary(streamDelivery, {
+    threadId,
+    turnId: "turn-intent-copy",
+    itemId: "commentary-1",
+    text: "我先跑一条命令",
+  });
+
+  assert.deepEqual(progressMessages(sent).map((entry) => entry.text), ["好的，我来看一下这个视频"]);
+});
+
+test("ordinary chat has no opening bubble", async () => {
+  const { sent, streamDelivery } = createHarness({ openingProgressDelayMs: 5 });
+  const threadId = "thread-chat";
+  queueTarget(streamDelivery, threadId);
+  await startTurn(streamDelivery, threadId, "turn-chat");
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.deepEqual(progressMessages(sent), []);
+});
+
+test("no fallback progress inside the first ten seconds after 处理中", async () => {
   const { sent, streamDelivery } = createHarness();
   const threadId = "thread-quiet";
   const turnId = "turn-quiet";
@@ -73,161 +165,207 @@ test("no progress inside the first 30 seconds after 处理中", async () => {
   await streamDelivery.handleRuntimeEvent({ type: "runtime.turn.started", payload: { threadId, turnId } });
 
   await toolStarted(streamDelivery, { threadId, turnId, itemId: "call-1", toolType: "pwsh", command: "echo hi" });
-  assert.deepEqual(progressMessages(sent), [], "处理中 must stand alone for 30 seconds");
+  assert.deepEqual(progressMessages(sent), [], "处理中 must stand alone for ten seconds");
 
-  streamDelivery.stateByRunKey.get(`${threadId}:${turnId}`).turnStartedAtMs = Date.now() - 30_001;
+  streamDelivery.stateByRunKey.get(`${threadId}:${turnId}`).turnStartedAtMs = Date.now() - 10_001;
   await toolStarted(streamDelivery, { threadId, turnId, itemId: "call-2", toolType: "pwsh", command: "echo hi" });
   assert.equal(progressMessages(sent).length, 1, "progress resumes once the quiet window has passed");
 });
 
-test("a tool call reports progress even when the model wrote no interim text", async () => {  const { sent, streamDelivery } = createHarness();
-  queueTarget(streamDelivery, "thread-1");
-  await startTurn(streamDelivery, "thread-1", "turn-1");
+test("fallback progress is a natural sentence, not a tool log", async () => {
+  const { sent, streamDelivery } = createHarness();
+  const threadId = "thread-natural";
+  queueTarget(streamDelivery, threadId);
+  await startTurn(streamDelivery, threadId, "turn-natural");
 
   await toolStarted(streamDelivery, {
-    threadId: "thread-1",
-    turnId: "turn-1",
-    itemId: "call-1",
-    toolType: "pwsh",
-    command: "Get-Date",
+    threadId, turnId: "turn-natural", itemId: "call-1", toolType: "pwsh", command: "Get-Date",
   });
 
   const progress = progressMessages(sent);
-  assert.equal(progress.length, 1, "the first tool of a turn must report");
-  assert.match(progress[0].text, /pwsh/u);
-  assert.match(progress[0].text, /Get-Date/u);
+  assert.equal(progress.length, 1);
+  assert.equal(progress[0].text, "我先跑一条命令：Get-Date");
+  assert.doesNotMatch(progress[0].text, /pwsh|正在执行|【进度】/u);
+  assert.doesNotMatch(progress[0].text, /[（）]/u);
 });
 
-test("further tools in the same turn are throttled", async () => {
+test("test and git commands are described by what they do", async () => {
   const { sent, streamDelivery } = createHarness();
-  queueTarget(streamDelivery, "thread-2");
-  await startTurn(streamDelivery, "thread-2", "turn-2");
+  const threadId = "thread-verbs";
+  queueTarget(streamDelivery, threadId);
+  await startTurn(streamDelivery, threadId, "turn-verbs");
 
-  for (const index of [1, 2, 3, 4]) {
+  await toolStarted(streamDelivery, {
+    threadId, turnId: "turn-verbs", itemId: "call-1", toolType: "pwsh", command: "npm test",
+  });
+  expireToolThrottle(streamDelivery);
+  await toolStarted(streamDelivery, {
+    threadId, turnId: "turn-verbs", itemId: "call-2", toolType: "pwsh", command: "git status",
+  });
+
+  assert.deepEqual(progressMessages(sent).map((entry) => entry.text), [
+    "我先跑一下测试",
+    "在看一下改动",
+  ]);
+});
+
+test("multiple tool steps produce multiple short bubbles over time", async () => {
+  const { sent, streamDelivery } = createHarness();
+  const threadId = "thread-multi";
+  queueTarget(streamDelivery, threadId);
+  await startTurn(streamDelivery, threadId, "turn-multi");
+
+  await toolStarted(streamDelivery, {
+    threadId, turnId: "turn-multi", itemId: "call-1", toolType: "ops_bash", command: "npm test",
+  });
+  expireToolThrottle(streamDelivery);
+  await toolStarted(streamDelivery, {
+    threadId, turnId: "turn-multi", itemId: "call-2", toolType: "apply_patch", command: "src/app.js",
+  });
+  expireToolThrottle(streamDelivery);
+  await toolStarted(streamDelivery, {
+    threadId, turnId: "turn-multi", itemId: "call-3", toolType: "web_search", command: "Poke bot docs",
+  });
+
+  assert.deepEqual(progressMessages(sent).map((entry) => entry.text), [
+    "我先跑一下测试",
+    "在改文件",
+    "在查资料",
+  ]);
+});
+
+test("a commentary reply becomes ordinary bubbles and may carry two thoughts", async () => {
+  const { sent, streamDelivery } = createHarness();
+  const threadId = "thread-commentary";
+  queueTarget(streamDelivery, threadId);
+  await startTurn(streamDelivery, threadId, "turn-commentary");
+
+  await commentary(streamDelivery, {
+    threadId,
+    turnId: "turn-commentary",
+    itemId: "commentary-1",
+    text: "【进度】我先看一下这份资料。\n\n看完再给你结论。",
+  });
+
+  const progress = progressMessages(sent);
+  assert.equal(progress.length, 2);
+  assert.deepEqual(progress.map((entry) => entry.text), ["我先看一下这份资料。", "看完再给你结论。"]);
+  assert.ok(progress.every((entry) => !entry.text.includes("【进度】")));
+});
+
+test("a tool event right after commentary is not repeated in another voice", async () => {
+  const { sent, streamDelivery } = createHarness();
+  const threadId = "thread-dedupe";
+  queueTarget(streamDelivery, threadId);
+  await startTurn(streamDelivery, threadId, "turn-dedupe");
+
+  await commentary(streamDelivery, {
+    threadId, turnId: "turn-dedupe", itemId: "commentary-1", text: "我先看一下项目结构。",
+  });
+  await toolStarted(streamDelivery, {
+    threadId, turnId: "turn-dedupe", itemId: "call-1", toolType: "pwsh", command: "Get-Date",
+  });
+
+  assert.equal(progressMessages(sent).length, 1, "the model already said what this step is doing");
+});
+
+test("identical progress text is not repeated", async () => {
+  const { sent, streamDelivery } = createHarness();
+  const threadId = "thread-repeat";
+  queueTarget(streamDelivery, threadId);
+  await startTurn(streamDelivery, threadId, "turn-repeat");
+
+  await toolStarted(streamDelivery, {
+    threadId, turnId: "turn-repeat", itemId: "call-1", toolType: "pwsh", command: "echo hi",
+  });
+  expireToolThrottle(streamDelivery);
+  await toolStarted(streamDelivery, {
+    threadId, turnId: "turn-repeat", itemId: "call-2", toolType: "pwsh", command: "echo hi",
+  });
+
+  assert.equal(progressMessages(sent).length, 1);
+});
+
+test("progress is capped per turn and never replaces the final answer", async () => {
+  const { sent, streamDelivery } = createHarness();
+  const threadId = "thread-cap";
+  queueTarget(streamDelivery, threadId);
+  await startTurn(streamDelivery, threadId, "turn-cap");
+
+  for (let index = 1; index <= 12; index += 1) {
+    expireToolThrottle(streamDelivery);
     await toolStarted(streamDelivery, {
-      threadId: "thread-2",
-      turnId: "turn-2",
+      threadId,
+      turnId: "turn-cap",
       itemId: `call-${index}`,
       toolType: "pwsh",
       command: `echo ${index}`,
     });
   }
-
-  assert.equal(progressMessages(sent).length, 1,
-    "a multi-step turn must not flood the chat with progress messages");
-});
-
-test("progress resumes once the throttle window has passed", async () => {
-  const { sent, streamDelivery } = createHarness();
-  queueTarget(streamDelivery, "thread-3");
-  await startTurn(streamDelivery, "thread-3", "turn-3");
-
-  await toolStarted(streamDelivery, {
-    threadId: "thread-3", turnId: "turn-3", itemId: "call-a", toolType: "pwsh", command: "echo a",
-  });
-  assert.equal(progressMessages(sent).length, 1);
-
-  for (const state of streamDelivery.stateByRunKey.values()) {
-    state.toolProgressAtMs = Date.now() - 31_000;
-  }
-  await toolStarted(streamDelivery, {
-    threadId: "thread-3", turnId: "turn-3", itemId: "call-b", toolType: "pwsh", command: "echo b",
-  });
-  assert.equal(progressMessages(sent).length, 2, "the window elapsing must re-enable progress");
-});
-
-test("progress never substitutes for the final reply", async () => {
-  const { sent, streamDelivery } = createHarness();
-  queueTarget(streamDelivery, "thread-4");
-  await startTurn(streamDelivery, "thread-4", "turn-4");
-  await toolStarted(streamDelivery, {
-    threadId: "thread-4", turnId: "turn-4", itemId: "call-1", toolType: "pwsh", command: "echo hi",
-  });
   await streamDelivery.handleRuntimeEvent({
     type: "runtime.reply.completed",
-    payload: { threadId: "thread-4", turnId: "turn-4", itemId: "answer", text: "done", phase: "final_answer" },
+    payload: { threadId, turnId: "turn-cap", itemId: "answer", text: "done", phase: "final_answer" },
   });
 
-  const progress = progressMessages(sent);
+  assert.equal(progressMessages(sent).length, 8, "a long turn must not flood the chat");
   const finals = sent.filter((entry) => entry.messageKind !== "progress");
-  assert.equal(progress.length, 1);
-  assert.equal(finals.length, 1, "the final answer must still be delivered in full");
+  assert.equal(finals.length, 1);
   assert.equal(finals[0].text, "done");
 });
 
 test("a tool event with nothing to describe reports nothing", async () => {
   const { sent, streamDelivery } = createHarness();
-  queueTarget(streamDelivery, "thread-5");
-  await startTurn(streamDelivery, "thread-5", "turn-5");
-  await toolStarted(streamDelivery, { threadId: "thread-5", turnId: "turn-5", itemId: "call-x" });
+  const threadId = "thread-empty";
+  queueTarget(streamDelivery, threadId);
+  await startTurn(streamDelivery, threadId, "turn-empty");
+  await toolStarted(streamDelivery, { threadId, turnId: "turn-empty", itemId: "call-x" });
   assert.deepEqual(progressMessages(sent), []);
 });
 
 test("quick read-only inspection is not announced", async () => {
-  // Every `read` used to produce a message, which turned one question into four
-  // chat messages. These tools are steps, not progress worth reporting.
-  for (const toolType of ["read", "grep", "glob", "Read"]) {
+  for (const toolType of ["read", "grep", "glob", "Read", "ops_inspect_local_file"]) {
     const { sent, streamDelivery } = createHarness();
-    queueTarget(streamDelivery, `thread-quiet-${toolType}`);
-    const threadId = `thread-quiet-${toolType}`;
-    await startTurn(streamDelivery, threadId, "turn-q");
+    const threadId = `thread-read-${toolType}`;
+    queueTarget(streamDelivery, threadId);
+    await startTurn(streamDelivery, threadId, "turn-read");
     await toolStarted(streamDelivery, {
-      threadId, turnId: "turn-q", itemId: "call-1", toolType, command: toolType,
+      threadId, turnId: "turn-read", itemId: "call-1", toolType, command: toolType,
     });
     assert.deepEqual(progressMessages(sent), [], `${toolType} must stay quiet`);
   }
 });
 
-test("a tool that describes itself by name is not repeated", async () => {
-  const { sent, streamDelivery } = createHarness();
-  queueTarget(streamDelivery, "thread-8");
-  await startTurn(streamDelivery, "thread-8", "turn-8");
-  await toolStarted(streamDelivery, {
-    threadId: "thread-8", turnId: "turn-8", itemId: "call-1", toolType: "web_search", command: "web_search",
-  });
-  const progress = progressMessages(sent);
-  assert.equal(progress.length, 1);
-  assert.equal(progress[0].text, "正在执行 web_search",
-    "the status line must not repeat the tool name in parentheses");
-});
-
-test("a tool with a distinct command keeps it as context", async () => {
-  const { sent, streamDelivery } = createHarness();
-  queueTarget(streamDelivery, "thread-9");
-  await startTurn(streamDelivery, "thread-9", "turn-9");
-  await toolStarted(streamDelivery, {
-    threadId: "thread-9", turnId: "turn-9", itemId: "call-1", toolType: "pwsh", command: "npm test",
-  });
-  assert.equal(progressMessages(sent)[0].text, "正在执行 pwsh（npm test）");
-});
-
 test("a silent delivery policy produces no progress at all", async () => {
   const { sent, streamDelivery } = createHarness();
-  streamDelivery.queueReplyTargetForThread("thread-6", {
+  streamDelivery.queueReplyTargetForThread("thread-silent", {
     userId: "user-1",
     contextToken: "ctx-1",
     deliveryPolicy: "silent",
   });
-  await startTurn(streamDelivery, "thread-6", "turn-6");
+  await startTurn(streamDelivery, "thread-silent", "turn-silent");
+  await commentary(streamDelivery, {
+    threadId: "thread-silent", turnId: "turn-silent", itemId: "c-1", text: "还在处理。",
+  });
   await toolStarted(streamDelivery, {
-    threadId: "thread-6", turnId: "turn-6", itemId: "call-1", toolType: "pwsh", command: "echo hi",
+    threadId: "thread-silent", turnId: "turn-silent", itemId: "call-1", toolType: "pwsh", command: "echo hi",
   });
   assert.deepEqual(sent, [], "background turns must stay silent");
 });
 
-test("a long command is truncated rather than pasted whole", async () => {
+test("a long command is omitted instead of pasted whole", async () => {
   const { sent, streamDelivery } = createHarness();
-  queueTarget(streamDelivery, "thread-7");
-  await startTurn(streamDelivery, "thread-7", "turn-7");
+  const threadId = "thread-long";
+  queueTarget(streamDelivery, threadId);
+  await startTurn(streamDelivery, threadId, "turn-long");
   await toolStarted(streamDelivery, {
-    threadId: "thread-7",
-    turnId: "turn-7",
+    threadId,
+    turnId: "turn-long",
     itemId: "call-1",
     toolType: "pwsh",
     command: `Set-Content -LiteralPath 'C:\\very\\long\\path' -Value '${"x".repeat(400)}'`,
   });
   const progress = progressMessages(sent);
   assert.equal(progress.length, 1);
-  assert.ok(progress[0].text.length < 200,
-    `progress must stay a status line, got ${progress[0].text.length} chars`);
+  assert.equal(progress[0].text, "我先跑一条命令");
+  assert.ok(progress[0].text.length < 100);
 });

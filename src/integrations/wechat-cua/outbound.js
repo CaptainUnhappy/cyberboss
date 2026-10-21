@@ -28,6 +28,7 @@ const crypto = require("node:crypto");
 
 const { CuaSession, findWeChatWindow, sendMessage } = require("./client");
 const { SentLedger } = require("./loop");
+const { assertTargetAllowed } = require("../../core/target-denylist");
 
 const DEFAULT_TARGET = "文件传输助手";
 
@@ -94,8 +95,32 @@ async function sendWeChatCuaText(config, {
   if (!content.trim()) {
     throw new Error("sendWeChatCuaText needs non-empty text");
   }
+  // Cua is an operator switch, not a fallback. Until 2026-10-16 this writer ran whenever a
+  // caller asked for it - including the deliberate `BRIDGE_BAD_RECIPIENT -> Cua` fallback in
+  // the channel adapter - so "Cua off" only meant "not chosen by default": a label-addressed
+  // send could still be handed here, and the driver would then operate whichever client window
+  // it picked (measured: a canary receipt was typed into the OTHER account's instance, which is
+  // what "Cua operated azzy" means on this desktop). With the switch off, refuse here - before
+  // a session, a window, or a keystroke exists.
+  if (config?.wechatCuaEnabled !== true) {
+    const error = new Error(
+      "the Cua writer is disabled in this deployment (CYBERBOSS_ENABLE_WECHAT_CUA is not true); "
+      + "send through the injected bridge, or re-enable Cua deliberately",
+    );
+    error.code = "CUA_DISABLED";
+    error.deliveryUncertain = false;
+    throw error;
+  }
   const resolvedTalker = String(talker || contact || "").trim();
+  // Denied targets are refused on both spellings this path can carry: the wxid it addresses by,
+  // and the conversation label it would open.
+  assertTargetAllowed({
+    target: [resolvedTalker, contact, chatLabel],
+    denylist: config?.wechatDenyTargets,
+    what: "send to",
+  });
   const chat = chatLabel || resolveLabel(resolvedTalker, { fallback: resolvedTalker === "" ? DEFAULT_TARGET : "" });
+  assertTargetAllowed({ target: chat, denylist: config?.wechatDenyTargets, what: "send to" });
 
   const cua = session || new CuaSession(`cyberboss-out-${process.pid}`);
   let win;
@@ -127,6 +152,10 @@ async function sendWeChatCuaText(config, {
     result = sendMessage(win, chat, content, {
       session: cua,
       allowForegroundSwitch: !config?.wechatCuaNoForegroundSwitch,
+      // Which keystroke sends on THIS client (WeChat can be configured to need Ctrl+Enter,
+      // in which case a bare Return only inserts a newline). Configured rather than guessed:
+      // the wrong chord does not fail loudly, it leaves the reply in the composer.
+      ...(config?.cuaSendChord ? { sendChord: config.cuaSendChord } : {}),
     });
   } catch (error) {
     // Anything thrown out of the send ladder before a single keystroke is a certain

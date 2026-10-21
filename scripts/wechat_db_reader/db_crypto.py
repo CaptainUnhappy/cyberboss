@@ -480,10 +480,30 @@ class DecryptCache:
         self._key_hex = key_hex
         self._lock = threading.Lock()
         self._stamps: dict[str, tuple] = {}
+        #: 本进程实际在用的那份明文库（默认共享名；被占用时退到私有名）。
+        self._chosen: dict[str, Path] = {}
 
     @property
     def cache_dir(self) -> Path:
         return self._cache_dir
+
+    def path_for(self, src: Path) -> Path:
+        """本进程读写该源库时用的明文快照路径（可能是私有副本）。"""
+        return self._chosen.get(str(src)) or (self._cache_dir / src.name)
+
+    def _private_path(self, src: Path) -> Path:
+        """本进程独占的明文快照名：共享名被别人占住时的退路。"""
+        return self._cache_dir / f"{src.name}.pid{os.getpid()}"
+
+    def drop_private_copies(self) -> None:
+        """删掉本进程用过的私有副本（干净退出时调用；被强杀时留给按 pid 清理）。"""
+        for path in list(self._chosen.values()):
+            for candidate in (path, Path(str(path) + "-wal"), Path(str(path) + "-shm")):
+                try:
+                    candidate.unlink()
+                except OSError:
+                    pass
+        self._chosen.clear()
 
     def _stamp_of(self, src: Path) -> tuple:
         try:
@@ -502,7 +522,7 @@ class DecryptCache:
     def needs_refresh(self, src: Path) -> bool:
         """源库（或 WAL）是否已变化到需要重新解密。"""
         key = str(src)
-        dst = self._cache_dir / src.name
+        dst = self.path_for(src)
         return not (self._stamps.get(key) == self._stamp_of(src)
                     and dst.exists() and dst.stat().st_size > 0)
 
@@ -512,14 +532,19 @@ class DecryptCache:
         注意：重新解密会覆盖明文库文件，调用方必须**先关闭**该库上已打开的
         连接（Windows 下被占用的文件无法覆盖）。
 
-        若覆盖仍失败（其他进程/杀软占用了快照，或同进程另有实例），但已存在
-        一份可用的旧快照，则**降级沿用旧快照**并告警——宁可数据略旧，也不能
-        让整个会话列表/消息读取直接报错。
+        正常情况下用的是共享名 ``<cache_dir>/<name>``。若**别的进程**正占着
+        这份共享快照（Windows 下 ``os.replace`` 撞 WinError 5），则退到本进程
+        独占的 ``<cache_dir>/<name>.pid<PID>``：**新鲜度优先于共享**。冻结在一
+        份旧快照上才是真正的故障——2026-10-14 实测：机器人读了 11 小时的旧库，
+        期间谁的消息都没回，而每个 reader 的日志里只有一行"沿用旧快照"。
+
+        只有连私有副本都写不动时，才沿用磁盘上那份旧快照并告警——宁可数据略
+        旧，也不能让整个会话列表/消息读取直接报错。
         """
         with self._lock:
             stamp = self._stamp_of(src)
             key = str(src)
-            dst = self._cache_dir / src.name
+            dst = self.path_for(src)
 
             if (not force and self._stamps.get(key) == stamp
                     and dst.exists() and dst.stat().st_size > 0):
@@ -528,20 +553,40 @@ class DecryptCache:
             try:
                 stats = decrypt_database(src, dst, self._key_hex)
             except OSError as exc:
-                if dst.exists() and dst.stat().st_size > 0:
-                    logger.warning(
-                        "重新解密 %s 失败（%s），沿用已有一份快照（数据可能略旧）",
-                        src.name, exc,
-                    )
+                private = self._private_path(src)
+                if dst != private:
+                    try:
+                        stats = decrypt_database(src, private, self._key_hex)
+                    except OSError as private_exc:
+                        return self._fall_back_to_stale(src, dst, stamp, exc, private_exc)
+                    self._chosen[key] = private
                     self._stamps[key] = stamp
-                    return dst
-                raise
+                    logger.warning(
+                        "共享快照 %s 被别的进程占用（%s），改用本进程私有副本 %s："
+                        "继续读新数据，代价是这份明文库不再共享",
+                        src.name, exc, private.name,
+                    )
+                    return private
+                return self._fall_back_to_stale(src, dst, stamp, exc, None)
             self._stamps[key] = stamp
             logger.debug(
                 "解密 %s -> %s (%d 页, WAL %d 页, 异常 %d 页)",
                 src.name, dst.name, stats["pages"], stats["wal_pages"], stats["bad_pages"],
             )
             return dst
+
+    def _fall_back_to_stale(self, src: Path, dst: Path, stamp: tuple,
+                            exc: OSError, private_exc: Optional[OSError]) -> Path:
+        """两条路都写不动时，沿用磁盘上那份快照（能读旧数据，好过读不了）。"""
+        if dst.exists() and dst.stat().st_size > 0:
+            logger.warning(
+                "重新解密 %s 失败（%s%s），沿用已有一份快照（数据可能略旧）",
+                src.name, exc,
+                f"；私有副本也失败（{private_exc}）" if private_exc else "",
+            )
+            self._stamps[str(src)] = stamp
+            return dst
+        raise private_exc or exc
 
     def invalidate(self, src: Optional[Path] = None) -> None:
         """让缓存失效（不传则全部失效）。"""

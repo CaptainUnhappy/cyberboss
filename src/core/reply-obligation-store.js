@@ -26,6 +26,10 @@ const TERMINAL_OUTCOMES = new Set([
   "verified",
   "deferred_durable",
   "explicit_silent",
+  // The turn spoke first (ack / intent opening) and then declined to answer; a closing
+  // line was delivered so the chat is not left hanging. Not a failure of delivery, but
+  // it must stay visible: the user asked for something and got no content (2026-10-19).
+  "promised_silent",
   ...TERMINAL_FAILURE_OUTCOMES,
 ]);
 
@@ -239,6 +243,24 @@ class ReplyObligationStore {
       mutate(entry) {
         entry.deliveryCertainty = "certain_not_dispatched";
         entry.lastError = "";
+      },
+    });
+  }
+
+  /**
+   * The turn promised work and then answered with no content; the closing line went out.
+   *
+   * Deliberately NOT `explicit_silent`: that outcome means "nothing was owed to the user"
+   * (资料收件), while this one means "the user was told we would handle it and the content
+   * never came". The summary counts it under attentionRequired so the watchdog sees it.
+   */
+  markPromisedSilent(id, { closingDelivered = true } = {}) {
+    return this.terminate(id, "promised_silent", {
+      mutate(entry) {
+        entry.deliveryCertainty = closingDelivered ? "certain" : "certain_not_dispatched";
+        entry.lastError = closingDelivered
+          ? "the turn spoke, then answered with no content; a closing line was sent"
+          : "the turn spoke, then answered with no content and the closing line did not dispatch";
       },
     });
   }
@@ -638,7 +660,7 @@ function statusForTerminalOutcome(outcome) {
     ? "verified"
     : outcome === "deferred_durable"
       ? "deferred"
-      : outcome === "explicit_silent"
+      : (outcome === "explicit_silent" || outcome === "promised_silent")
         ? "suppressed"
         : outcome === "no_reply_timeout"
           ? "timed_out"
@@ -663,9 +685,11 @@ function buildSummary(entries, nowMs) {
     verifiedCount: obligations.filter((entry) => entry.terminalOutcome === "verified").length,
     deferredCount: obligations.filter((entry) => entry.terminalOutcome === "deferred_durable").length,
     suppressedCount: obligations.filter((entry) => entry.terminalOutcome === "explicit_silent").length,
+    promisedSilentCount: obligations.filter((entry) => entry.terminalOutcome === "promised_silent").length,
     terminalFailureCount: obligations.filter((entry) => TERMINAL_FAILURE_OUTCOMES.has(entry.terminalOutcome)).length,
     attentionRequiredCount: obligations.filter((entry) => (
       entry.terminalOutcome === "deferred_durable"
+      || entry.terminalOutcome === "promised_silent"
       || TERMINAL_FAILURE_OUTCOMES.has(entry.terminalOutcome)
     )).length,
     oldestOpenCreatedAt: created.length ? new Date(created[0]).toISOString() : "",

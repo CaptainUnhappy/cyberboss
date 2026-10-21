@@ -53,11 +53,58 @@ function session({ windows, snapshots }) {
   };
 }
 
+// Measured 2026-10-16 on the live desktop: two clients, same binary, two accounts
+// (pid 31468 = Ally, pid 48900 = Azzy). A window record names no account, so the scorer
+// below cannot tell them apart - and the canary receipts show what that cost: the driver
+// ended up in the client whose chat list has no "Ally" row.
+const ALLY = { pid: 31468, window_id: 50, title: "微信", app_name: "Weixin.exe", minimized: false, bounds: { x: 0, y: 0, width: 1107, height: 866 } };
+const AZZY = { pid: 48900, window_id: 60, title: "微信", app_name: "Weixin.exe", minimized: true, bounds: { x: -31992, y: -32000, width: 183, height: 26 } };
+
 test_a_promo_dialog_never_wins_over_the_chat_window();
 test_without_a_structural_match_the_largest_window_is_used();
 test_a_chat_like_window_of_another_binary_never_wins_over_the_client();
 test_the_binary_filter_holds_even_when_the_client_has_no_structural_match();
+test_two_client_processes_are_refused_instead_of_guessed_between();
+test_an_explicit_pid_pin_picks_the_client_deliberately();
 console.log("all window tests passed");
+
+function test_two_client_processes_are_refused_instead_of_guessed_between() {
+  const s = session({
+    windows: [ALLY, AZZY],
+    snapshots: {
+      50: [row("柳毓琳\nhi\n13:00\n"), row("Azzy\nold\n13:01\n"), composer],
+      60: [row("Ally\nhi\n13:02\n"), row("柳毓琳\nold\n13:03\n"), composer],
+    },
+  });
+  assert.throws(
+    () => findWeChatWindow(s),
+    (error) => {
+      assert.strictEqual(error.code, "CUA_WINDOW_AMBIGUOUS", "the refusal must be identifiable");
+      assert.strictEqual(error.deliveryUncertain, false, "nothing was typed, so this is a CERTAIN failure");
+      assert.match(error.message, /pid=31468/);
+      assert.match(error.message, /pid=48900/, "the message must name both candidates");
+      return true;
+    },
+    "driving the wrong account is worse than not driving anything",
+  );
+  console.log("ok   two client processes are refused, never guessed between");
+}
+
+function test_an_explicit_pid_pin_picks_the_client_deliberately() {
+  const s = session({
+    windows: [ALLY, AZZY],
+    snapshots: { 50: [row("柳毓琳\nhi\n13:00\n"), composer], 60: [row("Ally\nhi\n13:02\n"), composer] },
+  });
+  process.env.CYBERBOSS_CUA_WINDOW_PID = "48900";
+  try {
+    const win = findWeChatWindow(s);
+    assert.strictEqual(win.pid, 48900, "an explicit pin selects that client, and only it");
+    assert.strictEqual(win.candidates, 1, "the pin shrinks the pool instead of adding a tie-breaker");
+  } finally {
+    delete process.env.CYBERBOSS_CUA_WINDOW_PID;
+  }
+  console.log("ok   an explicit pid pin picks the client deliberately");
+}
 
 function test_a_promo_dialog_never_wins_over_the_chat_window() {
   const s = session({

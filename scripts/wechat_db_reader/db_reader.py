@@ -213,7 +213,10 @@ class WeChatDbReader:
         """
         with self._lock:
             if self._cache.needs_refresh(src):
-                stale_key = str(self._cache.cache_dir / src.name)
+                # `path_for` 给的是**当前**那份快照的路径：共享名被别的进程占住
+                # 之后本进程用的是私有副本，连接就挂在私有名上，这里必须按它
+                # 关连接，否则旧连接会一直占着文件不放。
+                stale_key = str(self._cache.path_for(src))
                 stale = self._conns.pop(stale_key, None)
                 if stale is not None:
                     try:
@@ -277,6 +280,15 @@ class WeChatDbReader:
             self._conns.clear()
             self._table_index.clear()
             self._display_map = None
+
+    def drop_private_snapshots(self) -> None:
+        """干净退出前删掉本进程的私有快照副本（共享名那份留着给别人用）。
+
+        进程被强杀时没有这个机会，下一个 reader 启动时会按 pid 清理死进程留下
+        的副本（`scripts/wechat-db-inbox-read.py` 的 `prune_private_snapshots`）。
+        """
+        self.close()
+        self._cache.drop_private_copies()
 
     # ── 库定位 ──────────────────────────────────────────────────────
 

@@ -58,3 +58,4 @@ Status: implemented
 - 代价：本轮**未提交**。工作副本里还有其它会话未提交的 14 个改动文件（含 `client.js` 里 78 行 `WM_RETURN` 窗口消息档，与本改动无关），单独 commit 会把别人未完成的工作一起带进来，因此代码与笔记都留在工作副本：`src/integrations/wechat-cua/client.js`、`test/wechat-cua-window.test.js`、本篇。
 - 未覆盖：canary 自身仍是 `lastStatus=failed` / `consecutiveFailures=6`，且 routine（4/24h，实测 24h 内 6 次）与 urgent（4/24h）两条预算都耗尽 —— 它的下一次尝试由预算解冻时间决定（本轮被 `urgent_budget_wait` 记下的 `nextDueAt=2026-10-15T01:53:32.502Z`；`decideCanaryDue` 每次都会重算，该字段只是对外展示值）。本轮没有为了"看起来绿"去动预算或伪造 demand。
 - 未覆盖：`Get-WeChatWindow`-之外的其余既知缺陷仍在（`Ensure-WeixinStarted` 只看进程、watchdog `Restart` 停 8776 桥不拉回、失败发送留下草稿卡住后续写入、`window-message` 档对未送达也报 `verified=true`），本轮按"一次只修一个故障"未动。
+- **2026-10-16 补上这里留下的洞**：`app_name` 过滤挡得住"别的二进制"，挡不住"同一个二进制的两个账号"（本机 Ally/Azzy 多开）。现在候选跨多个客户端进程时 `findWeChatWindow` **直接拒绝**（`CUA_WINDOW_AMBIGUOUS`，除非显式 `CYBERBOSS_CUA_WINDOW_PID`），因为窗口记录里没有账号——**挑不到比挑错便宜**。同批把 CUA 写侧关掉，见[CUA 关掉，azzy 不再是服务可操作对象](2026-10-16-cua-disabled-and-azzy-off-limits.md)。

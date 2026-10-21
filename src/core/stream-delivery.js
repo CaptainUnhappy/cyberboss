@@ -3,23 +3,49 @@ const { sanitizeProtocolLeakText } = require("../adapters/runtime/codex/protocol
 const { buildReplyDeliveryIdempotencyKey } = require("./reply-obligation-store");
 const { normalizeDeliveryLocalId } = require("./delivery-local-id");
 const { MODEL_CANARY_DELIVERY_POLICY } = require("../integrations/weflow-model-canary");
+const {
+  buildOpeningProgressText,
+  pickOngoingProgressText,
+  normalizeTurnIntent,
+} = require("./turn-intent");
 
 const CURRENT_REPLY_HEADER = "===== 本轮模型回复 =====";
 const MAX_MEDIA_DELIVERY_ATTEMPTS = 2;
-// At most one 【进度】 message per turn per window. A multi-step turn can raise a
-// dozen tool events, and relaying each one would flood the chat.
-const TOOL_PROGRESS_THROTTLE_MS = 30_000;
 /**
- * Quiet window between the inbound acknowledgement (处理中) and the first 进度.
+ * What to say when a turn promised work and then decided to stay silent.
  *
- * A tool call usually starts within seconds, so without this the very first
- * 【进度】 lands right on top of 处理中 and the chat reads as noise. The operator's
- * rule: nothing for 30 seconds, then at most one every 30 seconds.
+ * The opening bubble ("好的，我来看一下这个视频") is sent before the model has decided anything,
+ * so a `{"action":"silent"}` final answer leaves the promise dangling: measured 2026-10-19 in
+ * the 美女 window, the chat ended on that promise with no summary. Silence is still allowed -
+ * it just must not be the last word after the bot has spoken.
  */
-const TURN_PROGRESS_QUIET_MS = 30_000;
-// Longest command fragment worth putting in a progress line before it stops
-// being a status and starts being a wall of text.
-const TOOL_PROGRESS_COMMAND_MAX = 80;
+const PROMISED_SILENT_CLOSING_TEXT = "这条我先收着，要总结或分析的话说一声。";
+/**
+ * Progress is deliberately not a status feed any more.
+ *
+ * The operator asked for the in-between messages to read like normal WeChat
+ * replies from someone who is doing the work, not like `【进度】 正在执行 tool`.
+ * Model-authored commentary is the primary source; tool events are only a
+ * fallback, and the fallback speaks in plain Chinese action phrases.
+ *
+ * Cadence is still bounded so a long turn cannot flood the chat: nothing inside
+ * the first ten seconds after 处理中, no fallback closer than twenty seconds to
+ * the previous one, and at most eight progress bubbles per turn. Hitting the cap
+ * only silences progress; the final answer is never affected.
+ */
+const TURN_PROGRESS_QUIET_MS = 10_000;
+const TOOL_PROGRESS_THROTTLE_MS = 20_000;
+// A commentary bubble already said what this step is doing; a tool-derived line
+// right behind it would be the same sentence twice in two voices.
+const PROGRESS_AFTER_COMMENTARY_QUIET_MS = 10_000;
+const MAX_PROGRESS_MESSAGES_PER_TURN = 8;
+const MAX_PROGRESS_SEGMENTS_PER_REPLY = 2;
+const PROGRESS_SEGMENT_MAX_CHARS = 160;
+const PROGRESS_DETAIL_MAX_CHARS = 36;
+// How long after 处理中 the intent-level opening waits. Short enough that it is
+// the first thing after the acknowledgement, long enough that a model which
+// writes its own opening first wins and this one is skipped.
+const OPENING_PROGRESS_DELAY_MS = 2_500;
 
 class StreamDelivery {
   constructor({
@@ -34,9 +60,11 @@ class StreamDelivery {
     onReplyTurnCompleted,
     onReplyTurnFailed,
     onReplyExplicitSilent,
+    onReplyPromisedSilent,
     onModelCanaryEvent,
     systemReplyRetryScheduleMs,
     sameTokenRetryDelayMs,
+    openingProgressDelayMs,
   }) {
     this.channelAdapter = channelAdapter;
     this.sessionStore = sessionStore;
@@ -50,6 +78,7 @@ class StreamDelivery {
     this.onReplyTurnCompleted = normalizeCallback(onReplyTurnCompleted);
     this.onReplyTurnFailed = normalizeCallback(onReplyTurnFailed);
     this.onReplyExplicitSilent = normalizeCallback(onReplyExplicitSilent);
+    this.onReplyPromisedSilent = normalizeCallback(onReplyPromisedSilent);
     this.onModelCanaryEvent = normalizeCallback(onModelCanaryEvent);
     this.systemReplyRetryScheduleMs = Array.isArray(systemReplyRetryScheduleMs) && systemReplyRetryScheduleMs.length
       ? systemReplyRetryScheduleMs.map((value) => Number(value)).filter((value) => Number.isFinite(value) && value >= 0)
@@ -57,6 +86,10 @@ class StreamDelivery {
     this.sameTokenRetryDelayMs = Number.isFinite(sameTokenRetryDelayMs) && sameTokenRetryDelayMs >= 0
       ? sameTokenRetryDelayMs
       : 800;
+    this.openingProgressDelayMs = Number.isFinite(Number(openingProgressDelayMs))
+      && Number(openingProgressDelayMs) >= 0
+      ? Number(openingProgressDelayMs)
+      : OPENING_PROGRESS_DELAY_MS;
     this.replyTargetByBindingKey = new Map();
     this.replyTargetByTurnKey = new Map();
     this.replyTargetQueueByThreadId = new Map();
@@ -156,41 +189,13 @@ class StreamDelivery {
         // the turn start is the anchor for the progress quiet window.
         state.turnStartedAtMs = Number(state.turnStartedAtMs) || Date.now();
         this.attachReplyTarget(state);
+        this.scheduleOpeningProgress(state);
         return;
       }
       case "runtime.tool.started": {
         const state = this.ensureRunState(threadId, turnId);
         this.attachReplyTarget(state);
-        // Progress used to depend entirely on the model volunteering an interim
-        // text block. Codex did that; DSH's model goes straight from reasoning to
-        // a tool call, so nothing was ever rendered as 【进度】. Tool events are
-        // the one genuinely live signal, so progress is derived from them here.
-        //
-        // Two bounds, both from the operator's rule: nothing inside the first 30
-        // seconds after 处理中, then at most one every 30 seconds.
-        const nowMs = Date.now();
-        const turnStartedAtMs = Number(state.turnStartedAtMs) || 0;
-        if (turnStartedAtMs && nowMs - turnStartedAtMs < TURN_PROGRESS_QUIET_MS) {
-          return;
-        }
-        const lastProgressAtMs = Number(state.toolProgressAtMs) || 0;
-        if (nowMs - lastProgressAtMs < TOOL_PROGRESS_THROTTLE_MS) {
-          return;
-        }
-        const progressText = buildToolProgressText(event.payload);
-        if (!progressText) {
-          return;
-        }
-        state.toolProgressAtMs = nowMs;
-        this.upsertItem(state, {
-          itemId: `tool-progress-${normalizeText(event.payload.itemId) || state.itemOrder.length + 1}`,
-          text: progressText,
-          completed: true,
-          // Rendered as 【进度】 by the channel adapter. Progress never closes the
-          // reply obligation - the delivery path keys that off messageKind.
-          phase: "commentary",
-        });
-        await this.flush(state, { force: false });
+        await this.publishToolProgress(state, event.payload);
         return;
       }
       case "runtime.reply.delta": {
@@ -205,11 +210,21 @@ class StreamDelivery {
       }
       case "runtime.reply.completed": {
         const state = this.ensureRunState(threadId, turnId);
+        const phase = normalizeMessagePhase(event.payload.phase);
+        const text = normalizeLineEndings(event.payload.text);
+        if (phase === "commentary" && !isModelCanaryReplyTarget(state.replyTarget)) {
+          this.publishCommentaryProgress(state, {
+            itemId: normalizeText(event.payload.itemId) || `item-${state.itemOrder.length + 1}`,
+            text,
+          });
+          await this.flush(state, { force: false });
+          return;
+        }
         this.upsertItem(state, {
           itemId: normalizeText(event.payload.itemId) || `item-${state.itemOrder.length + 1}`,
-          text: normalizeLineEndings(event.payload.text),
+          text,
           completed: true,
-          phase: normalizeMessagePhase(event.payload.phase),
+          phase,
         });
         if (!isModelCanaryReplyTarget(state.replyTarget)) {
           await this.flush(state, { force: false });
@@ -234,6 +249,8 @@ class StreamDelivery {
       case "runtime.turn.completed": {
         const state = this.ensureRunState(threadId, turnId);
         state.turnId = turnId || state.turnId;
+        state.turnEnding = true;
+        this.cancelOpeningProgress(state);
         this.captureTurnCompletionText(state, event.payload.text);
         if (isModelCanaryReplyTarget(state.replyTarget)) {
           await this.flushModelCanary(state);
@@ -255,6 +272,8 @@ class StreamDelivery {
           turnId,
           replyTarget: this.resolveReplyTargetForRun({ threadId, turnId }),
         };
+        state.turnEnding = true;
+        this.cancelOpeningProgress(state);
         if (isModelCanaryReplyTarget(state.replyTarget)) {
           await this.invokeModelCanaryEvent(state, { type: "turn_failed" });
         } else {
@@ -293,10 +312,216 @@ class StreamDelivery {
       sequence: this.runSequence += 1,
       threadReplyTargetAttached: false,
       finalReplyCandidateObserved: false,
+      // Progress budget and cadence. Counted when a bubble is queued, not when
+      // it is acknowledged, so a failed progress send still consumes its slot.
+      progressCount: 0,
+      progressTexts: new Set(),
+      lastProgressText: "",
+      lastCommentaryAtMs: 0,
+      lastToolProgressAtMs: 0,
+      openingTimer: null,
+      intentOngoingIndex: 0,
+      turnEnding: false,
+      /** This turn already closed its own silent ending with one short line. */
+      silentCloseSent: false,
     };
     this.stateByRunKey.set(runKey, created);
     this.attachReplyTarget(created);
     return created;
+  }
+
+  /**
+   * Schedule the intent-level opening ("好的，我来看一下这个视频").
+   *
+   * It is deliberately delayed a couple of seconds: a model that writes its own
+   * opening first should own the chat, and the timer is skipped when any progress
+   * has already gone out. The timer is cleared on turn end and when commentary
+   * wins, so it can never outlive its run.
+   */
+  scheduleOpeningProgress(state) {
+    if (!state || state.openingTimer) {
+      return;
+    }
+    this.attachReplyTarget(state);
+    const target = state.replyTarget;
+    if (!target
+      || target.deliveryPolicy === "silent"
+      || isModelCanaryReplyTarget(target)
+      || !normalizeTurnIntent(target.turnIntent)
+      || state.finalReplyCandidateObserved
+      || state.turnEnding
+      || (Number(state.progressCount) || 0) > 0) {
+      return;
+    }
+    state.openingTimer = setTimeout(() => {
+      this.emitOpeningProgress(state.runKey).catch((error) => {
+        console.error(
+          `[cyberboss] opening progress failed thread=${state.threadId}: ${error?.message || error}`
+        );
+      });
+    }, this.openingProgressDelayMs);
+    state.openingTimer.unref?.();
+  }
+
+  cancelOpeningProgress(state) {
+    if (!state?.openingTimer) {
+      return;
+    }
+    clearTimeout(state.openingTimer);
+    state.openingTimer = null;
+  }
+
+  async emitOpeningProgress(runKey) {
+    const state = this.stateByRunKey.get(normalizeText(runKey));
+    if (!state) {
+      return;
+    }
+    state.openingTimer = null;
+    if (state.finalReplyCandidateObserved
+      || state.turnEnding
+      || (Number(state.progressCount) || 0) > 0) {
+      return;
+    }
+    this.attachReplyTarget(state);
+    const target = state.replyTarget;
+    if (!target || target.deliveryPolicy === "silent" || isModelCanaryReplyTarget(target)) {
+      return;
+    }
+    const text = buildOpeningProgressText(target.turnIntent);
+    if (!text) {
+      return;
+    }
+    const dedupeKey = normalizeProgressDedupeKey(text);
+    if (!dedupeKey || state.progressTexts.has(dedupeKey) || state.lastProgressText === dedupeKey) {
+      return;
+    }
+
+    state.progressTexts.add(dedupeKey);
+    state.lastProgressText = dedupeKey;
+    // The opening counts as this turn's first process bubble, so the next
+    // tool-derived fallback waits a full throttle window instead of landing
+    // right behind it.
+    state.lastToolProgressAtMs = Date.now();
+    state.progressCount = (Number(state.progressCount) || 0) + 1;
+    state.intentOngoingIndex = 0;
+    this.upsertItem(state, {
+      itemId: "turn-opening",
+      text,
+      completed: true,
+      phase: "commentary",
+    });
+    await this.flush(state, { force: false });
+  }
+
+  /**
+   * Model-authored interim text is what a person would actually send: "我先看下
+   * 现在的结构", "测试跑完了，还差一处". Split it into at most two bubbles, clip
+   * each to a sentence-sized line, and never let it look like a tool log.
+   */
+  publishCommentaryProgress(state, { itemId, text }) {
+    if (!state || (Number(state.progressCount) || 0) >= MAX_PROGRESS_MESSAGES_PER_TURN) {
+      return;
+    }
+    const baseItemId = normalizeText(itemId) || `progress-${state.itemOrder.length + 1}`;
+    const available = MAX_PROGRESS_MESSAGES_PER_TURN - (Number(state.progressCount) || 0);
+    // A model that copied the old fallback ("我先跑一条命令") is answered with
+    // the task-level opening instead; the user should never see the internal
+    // step even when the model volunteers it.
+    const intentOpening = buildOpeningProgressText(state.replyTarget?.turnIntent);
+    const sourceText = intentOpening
+      && /^(?:我先(?:跑|执行|运行)|正在执行|正在运行)/u.test(normalizeProgressNarration(text))
+      ? intentOpening
+      : text;
+    const segments = splitProgressSegments(sourceText)
+      .slice(0, Math.min(available, MAX_PROGRESS_SEGMENTS_PER_REPLY));
+    if (!segments.length) {
+      return;
+    }
+
+    // The model's own words are the opening now; the deterministic one would be
+    // the same step said twice.
+    this.cancelOpeningProgress(state);
+    state.lastCommentaryAtMs = Date.now();
+    segments.forEach((segment, index) => {
+      const dedupeKey = normalizeProgressDedupeKey(segment);
+      if (!dedupeKey || state.progressTexts.has(dedupeKey) || state.lastProgressText === dedupeKey) {
+        return;
+      }
+      state.progressTexts.add(dedupeKey);
+      state.lastProgressText = dedupeKey;
+      // More than one segment in the same step is one thought per bubble; the
+      // original item id stays on the first so idempotency and debugging line up.
+      const segmentItemId = segments.length === 1
+        ? baseItemId
+        : `${baseItemId}#p${index + 1}`;
+      state.progressCount = (Number(state.progressCount) || 0) + 1;
+      this.upsertItem(state, {
+        itemId: segmentItemId,
+        text: segment,
+        completed: true,
+        // `commentary` still means "progress" to the delivery layer, which is
+        // what keeps it from closing the reply obligation.
+        phase: "commentary",
+      });
+    });
+  }
+
+  /**
+   * Fallback progress for a runtime whose model went straight to a tool call.
+   * Bounded on three axes so a long turn cannot become a status feed: quiet
+   * window after 处理中, minimum gap between fallbacks, and a per-turn cap.
+   */
+  async publishToolProgress(state, payload) {
+    if (!state || (Number(state.progressCount) || 0) >= MAX_PROGRESS_MESSAGES_PER_TURN) {
+      return;
+    }
+    const nowMs = Date.now();
+    const turnStartedAtMs = Number(state.turnStartedAtMs) || 0;
+    if (turnStartedAtMs && nowMs - turnStartedAtMs < TURN_PROGRESS_QUIET_MS) {
+      return;
+    }
+    if (nowMs - (Number(state.lastCommentaryAtMs) || 0) < PROGRESS_AFTER_COMMENTARY_QUIET_MS) {
+      return;
+    }
+    if (nowMs - (Number(state.lastToolProgressAtMs) || 0) < TOOL_PROGRESS_THROTTLE_MS) {
+      return;
+    }
+
+    const currentCount = Number(state.progressCount) || 0;
+    const intent = normalizeTurnIntent(state.replyTarget?.turnIntent);
+    // Speak at the task level first: "还在看这个视频" is what the user asked
+    // about; "在改文件" describes an implementation detail they never asked to
+    // follow. Only when the intent has no line left does the tool fallback show.
+    const intentText = intent
+      ? (currentCount === 0
+        ? buildOpeningProgressText(intent)
+        : pickOngoingProgressText(intent, Number(state.intentOngoingIndex) || 0))
+      : "";
+    const progressText = intentText || buildToolProgressText(payload, { first: currentCount === 0 });
+    if (!progressText) {
+      return;
+    }
+    if (intentText) {
+      state.intentOngoingIndex = currentCount === 0
+        ? 0
+        : (Number(state.intentOngoingIndex) || 0) + 1;
+    }
+    const dedupeKey = normalizeProgressDedupeKey(progressText);
+    if (!dedupeKey || state.progressTexts.has(dedupeKey) || state.lastProgressText === dedupeKey) {
+      return;
+    }
+
+    state.progressTexts.add(dedupeKey);
+    state.lastProgressText = dedupeKey;
+    state.lastToolProgressAtMs = nowMs;
+    state.progressCount = (Number(state.progressCount) || 0) + 1;
+    this.upsertItem(state, {
+      itemId: `tool-progress-${normalizeText(payload?.itemId) || state.itemOrder.length + 1}`,
+      text: progressText,
+      completed: true,
+      phase: "commentary",
+    });
+    await this.flush(state, { force: false });
   }
 
   attachReplyTarget(state) {
@@ -605,6 +830,47 @@ class StreamDelivery {
     await state.sendChain;
   }
 
+  /**
+   * Close a turn that has already spoken but ends with no reply.
+   *
+   * The opening/progress bubble is a promise ("好的，我来看一下这个视频"), and the model can still
+   * answer `{"action":"silent"}` afterwards - the promise must not be the last word. Only turns
+   * that spoke are closed: a plain silent collection (ack only, nothing promised) keeps its
+   * current semantics.
+   *
+   * @returns {Promise<boolean>} true when a closing line was delivered
+   */
+  async closePromisedSilentTurn(state) {
+    if (!state || state.silentCloseSent) {
+      return false;
+    }
+    if ((Number(state.progressCount) || 0) <= 0) {
+      return false;
+    }
+    if (!state.replyTarget || state.replyTarget.deliveryPolicy === "silent") {
+      return false;
+    }
+    state.silentCloseSent = true;
+    let closingDelivered = true;
+    try {
+      // Deliberately outside the obligation bookkeeping: the obligation records this as its
+      // own outcome (`promised_silent`) and must not be overwritten by a `verified` delivery
+      // of the closing line - the content the user asked for never arrived.
+      await this.sendSystemReply(state, PROMISED_SILENT_CLOSING_TEXT);
+    } catch (error) {
+      closingDelivered = false;
+      console.error(
+        `[cyberboss] promised-silent closing line failed thread=${state.threadId}: ${error?.message || error}`
+      );
+    }
+    console.log(
+      `[cyberboss] closed a promised-but-silent turn thread=${state.threadId} `
+      + `progress=${state.progressCount} delivered=${closingDelivered} text=${JSON.stringify(PROMISED_SILENT_CLOSING_TEXT)}`
+    );
+    await this.invokeReplyLifecycle(this.onReplyPromisedSilent, state, { closingDelivered });
+    return true;
+  }
+
   async sendReplyDelivery(state, delivery, { prependDeferredPrefix = false } = {}) {
     if (!delivery || !state.replyTarget) {
       return;
@@ -614,6 +880,9 @@ class StreamDelivery {
     if (delivery.kind === "silent") {
       if (!isProgress) {
         state.finalReplyCandidateObserved = true;
+        if (await this.closePromisedSilentTurn(state)) {
+          return;
+        }
         await this.invokeReplyLifecycle(this.onReplyExplicitSilent, state, {
           itemId: delivery.itemId,
         });
@@ -677,7 +946,13 @@ class StreamDelivery {
       try {
         const result = await this.channelAdapter.sendFile(payload);
         const localId = normalizeDeliveryLocalId(result?.localId);
-        if (result?.verified === true && localId) {
+        // The injected bridge confirms the send from inside the client but cannot report the
+        // message-store id (/api/sendFileMsg and /api/sendImagesMsg answer with code/msg only),
+        // so a bridge "verified" without a local id IS the strongest proof that driver can give.
+        // Every other writer still has to produce the row id.
+        const bridgeVerified = result?.verified === true
+          && normalizeText(result?.provider) === "wechat-bridge";
+        if ((result?.verified === true && localId) || bridgeVerified) {
           await this.invokeReplyLifecycle(this.onReplyDeliveryVerified, state, {
             localId,
             verifiedAt: normalizeText(result?.verifiedAt),
@@ -994,9 +1269,14 @@ class StreamDelivery {
   }
 
   rememberSuccessfulReplyTarget(state, target) {
-    state.replyTarget = normalizeReplyTarget(target);
+    // A refreshed/retry target describes a new route, not a new task; keep the
+    // turn intent so later progress bubbles still talk about the same work.
+    const carryIntent = normalizeTurnIntent(target?.turnIntent)
+      || normalizeTurnIntent(state.replyTarget?.turnIntent);
+    const normalized = normalizeReplyTarget({ ...target, turnIntent: carryIntent });
+    state.replyTarget = normalized;
     if (state.bindingKey) {
-      this.replyTargetByBindingKey.set(state.bindingKey, normalizeReplyTarget(target));
+      this.replyTargetByBindingKey.set(state.bindingKey, normalized);
     }
   }
 
@@ -1130,6 +1410,8 @@ class StreamDelivery {
     if (!normalizedRunKey) {
       return;
     }
+    const state = this.stateByRunKey.get(normalizedRunKey);
+    this.cancelOpeningProgress(state);
     this.replyTargetByTurnKey.delete(normalizedRunKey);
     this.stateByRunKey.delete(normalizedRunKey);
   }
@@ -1308,7 +1590,9 @@ function markdownToPlainText(text) {
   result = result.replace(/^\|(.+)\|$/gm, (_, inner) =>
     String(inner || "").split("|").map((cell) => cell.trim()).join("  ")
   );
-  result = result.replace(/\n{3,}/g, "\n\n");
+  // Keep up to two blank lines (3 newlines). Collapsing to a single blank line made
+  // multi-paragraph replies read as one wall of text in WeChat.
+  result = result.replace(/\n{4,}/g, "\n\n\n");
   return trimOuterBlankLines(result);
 }
 
@@ -1427,6 +1711,10 @@ function normalizeReplyTarget(target) {
   const replyObligationId = normalizeText(target.replyObligationId);
   if (replyObligationId) {
     normalized.replyObligationId = replyObligationId;
+  }
+  const turnIntent = normalizeTurnIntent(target.turnIntent);
+  if (turnIntent) {
+    normalized.turnIntent = turnIntent;
   }
   for (const key of [
     "modelCanaryRunId",
@@ -1701,26 +1989,235 @@ function normalizeSystemActionName(value) {
 }
 
 // Tools that are quick read-only inspection rather than work worth narrating.
-// Announcing every `read` turned one question into four chat messages.
-const QUIET_TOOL_TYPES = new Set(["read", "grep", "glob", "list", "ls", "cat", "search_files", "view"]);
+// Announcing every "read" turned one question into four chat messages.
+const QUIET_TOOL_TYPES = new Set([
+  "read",
+  "grep",
+  "glob",
+  "list",
+  "ls",
+  "cat",
+  "search_files",
+  "view",
+  "inspect",
+  "read_file",
+  "list_dir",
+  "list_files",
+  "ops_inspect_local_file",
+  "ops_glob",
+  "ops_grep",
+]);
+
+const PROGRESS_TOOL_RULES = [
+  {
+    pattern: /send[_-]?file|upload|attach|channel[_-]?send[_-]?file/,
+    ongoing: "在发文件",
+    first: "我先把文件发你",
+  },
+  { pattern: /sticker|emoji/, ongoing: "在找表情", first: "我先找个表情" },
+  { pattern: /memory|remember|forget|diary|journal/, ongoing: "在记一下", first: "我先记一下" },
+  { pattern: /timeline|schedule|reminder|checkin/, ongoing: "在整理时间线", first: "我先整理一下时间线" },
+  { pattern: /web[_-]?search|search[_-]?web|search/, ongoing: "在查资料", first: "我先查一下资料" },
+  { pattern: /web[_-]?fetch|fetch|open[_-]?url|browser|playwright|http/, ongoing: "在打开链接", first: "我先打开这个链接" },
+  { pattern: /apply[_-]?patch|edit|write|create[_-]?file|patch|replace/, ongoing: "在改文件", first: "我先改一处文件" },
+  {
+    pattern: /apk|dex|smali|frida|ida|radare|r2|seep|ghidra|objdump|strings|decompil|reverse|binary|elf|macho|sample|malware/,
+    ongoing: "在分析文件",
+    first: "我先看一下这个文件",
+  },
+  { pattern: /image|vision|ocr|video|audio|transcri|media/, ongoing: "在看素材", first: "我先看一下素材" },
+  {
+    pattern: /pwsh|powershell|bash|shell|terminal|exec|command|run[_-]?code|ops_bash|process|cmd/,
+    ongoing: "在跑一条命令",
+    first: "我先跑一条命令",
+    allowDetail: true,
+  },
+];
+
+const TEST_COMMAND_RE = /(?:^|\s)(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b|node\s+--test\b|pytest\b|jest\b|vitest\b|go\s+test\b|cargo\s+test\b/i;
+const GIT_INSPECT_RE = /(?:^|\s)git\s+(?:status|diff|log|show)\b/i;
+const INSTALL_COMMAND_RE = /(?:^|\s)(?:npm|pnpm|yarn)\s+(?:install|add|i)\b/i;
 
 /**
- * Build the 【进度】 line for a tool call, or "" when it should not be announced.
- *
- * Deliberately plain: the text is sanitized and markdown-stripped downstream, and
- * a command that reads like a structured action payload would be routed to the
- * action formatter instead of a progress message.
+ * Turn one tool event into a sentence a person would send, or null when the
+ * call is routine inspection that does not deserve a bubble.
  */
-function buildToolProgressText(payload) {
+function resolveToolActivity(payload) {
   const toolType = normalizeText(payload?.toolType);
-  if (!toolType || QUIET_TOOL_TYPES.has(toolType.toLowerCase())) {
+  const toolKey = normalizeToolKey(toolType);
+  const command = normalizeText(payload?.command);
+  if (!toolKey && !pickChineseDescription(payload?.toolDescription)) {
+    return null;
+  }
+  if (toolKey && QUIET_TOOL_TYPES.has(toolKey)) {
+    return null;
+  }
+
+  if (TEST_COMMAND_RE.test(command)) {
+    return { ongoing: "在跑测试", first: "我先跑一下测试", allowDetail: false };
+  }
+  if (INSTALL_COMMAND_RE.test(command)) {
+    return { ongoing: "在装依赖", first: "我先装一下依赖", allowDetail: false };
+  }
+  if (GIT_INSPECT_RE.test(command)) {
+    return { ongoing: "在看一下改动", first: "我先看一下现在的改动", allowDetail: false };
+  }
+  for (const rule of PROGRESS_TOOL_RULES) {
+    if (rule.pattern.test(toolKey)) {
+      return {
+        ongoing: rule.ongoing,
+        first: rule.first,
+        allowDetail: rule.allowDetail === true,
+      };
+    }
+  }
+
+  const description = pickChineseDescription(payload?.toolDescription);
+  if (description) {
+    return {
+      ongoing: description.startsWith("在") ? description : "在" + description,
+      first: description.startsWith("先") ? description : "我先" + description,
+      allowDetail: false,
+    };
+  }
+  return null;
+}
+
+function buildToolProgressText(payload, { first = false } = {}) {
+  const activity = resolveToolActivity(payload);
+  if (!activity) {
     return "";
   }
-  const command = normalizeText(payload?.command).replace(/\s+/gu, " ").slice(0, TOOL_PROGRESS_COMMAND_MAX);
-  // Tool events often describe the call with the tool's own name, which produced
-  // status lines like "read（read）". Say it once.
-  const redundant = !command || command.toLowerCase() === toolType.toLowerCase();
-  return redundant ? `正在执行 ${toolType}` : `正在执行 ${toolType}（${command}）`;
+  const base = first ? activity.first : activity.ongoing;
+  if (!activity.allowDetail) {
+    return base;
+  }
+  const detail = pickReadableCommand(payload) || pickChineseDescription(payload?.toolDescription);
+  return detail ? base + "：" + detail : base;
+}
+
+function normalizeToolKey(value) {
+  return normalizeText(value)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+function pickChineseDescription(value) {
+  const text = normalizeText(value).replace(/\s+/gu, " ");
+  if (!text || !/[\u4e00-\u9fff]/u.test(text)) {
+    return "";
+  }
+  // A description is model-authored prose, but it can still carry a path or a
+  // URL. Progress is not the place for internal locations.
+  if (/[\\/]|[A-Za-z]:|https?:/i.test(text)) {
+    return "";
+  }
+  return clipProgressSegment(text, 40);
+}
+
+/**
+ * A short command is useful context ("npm test", "git status"); a long one is
+ * the wall of text this change exists to remove. Anything with paths, shell
+ * operators, or code punctuation is treated as internal and omitted.
+ */
+function pickReadableCommand(payload) {
+  const toolType = normalizeText(payload?.toolType);
+  let command = normalizeText(payload?.command).replace(/\s+/gu, " ").trim();
+  if (!command) {
+    return "";
+  }
+  const prefix = toolType + ":";
+  if (toolType && command.toLowerCase().startsWith(prefix.toLowerCase())) {
+    command = command.slice(prefix.length).trim();
+  }
+  if (!command || command.toLowerCase() === toolType.toLowerCase()) {
+    return "";
+  }
+  if ([...command].length > PROGRESS_DETAIL_MAX_CHARS) {
+    return "";
+  }
+  if (/[\n\r{}\x60$|;&<>]/.test(command)) {
+    return "";
+  }
+  if (/[\\/]/.test(command)) {
+    return "";
+  }
+  if (/[=()[\]]/.test(command)) {
+    return "";
+  }
+  if (command.split(/\s+/).length > 4) {
+    return "";
+  }
+  return command;
+}
+
+/** Strip a prefix the model may have copied from the old implementation. */
+function normalizeProgressNarration(text) {
+  return normalizeLineEndings(String(text || ""))
+    .replace(/^\s*【\s*进度\s*】\s*/u, "")
+    .replace(/^\s*\[\s*进度\s*\]\s*/u, "")
+    .replace(/^\s*进度\s*[：:]\s*/u, "")
+    .trim();
+}
+
+/**
+ * One bubble should carry one thought. Blank-line paragraphs are separate
+ * bubbles (at most two); single line breaks become spaces so a paragraph stays
+ * one readable line.
+ */
+function splitProgressSegments(text) {
+  const normalized = normalizeProgressNarration(text);
+  const fence = String.fromCharCode(96, 96, 96);
+  if (!normalized || normalized.includes(fence)) {
+    return [];
+  }
+  const paragraphs = normalized
+    .split(/\n{2,}/u)
+    .map((paragraph) => paragraph.replace(/\s*\n+\s*/gu, " ").trim())
+    .filter(Boolean);
+  if (!paragraphs.length) {
+    return [];
+  }
+  const segments = paragraphs.length <= MAX_PROGRESS_SEGMENTS_PER_REPLY
+    ? paragraphs
+    : [
+      paragraphs.slice(0, MAX_PROGRESS_SEGMENTS_PER_REPLY - 1).join(" "),
+      paragraphs.slice(MAX_PROGRESS_SEGMENTS_PER_REPLY - 1).join(" "),
+    ];
+  return segments.map((segment) => clipProgressSegment(segment)).filter(Boolean);
+}
+
+function clipProgressSegment(value, maxChars = PROGRESS_SEGMENT_MAX_CHARS) {
+  const text = String(value || "").replace(/\s+/gu, " ").trim();
+  if (!text) {
+    return "";
+  }
+  const chars = [...text];
+  if (chars.length <= maxChars) {
+    return text;
+  }
+  const head = chars.slice(0, maxChars).join("");
+  const boundary = Math.max(
+    head.lastIndexOf("。"),
+    head.lastIndexOf("！"),
+    head.lastIndexOf("？"),
+    head.lastIndexOf("；"),
+    head.lastIndexOf("，")
+  );
+  const clipped = boundary >= Math.floor(maxChars * 0.6) ? head.slice(0, boundary + 1) : head;
+  return clipped + "…";
+}
+
+function normalizeProgressDedupeKey(text) {
+  return String(text || "")
+    .replace(/\s+/gu, "")
+    // The first bubble of a turn says "我先…", later ones say "在…". Both
+    // describe the same activity, so the prefix must not defeat dedupe.
+    .replace(/^(?:我先|在)/u, "")
+    .replace(/[。！？，、；：…]/gu, "")
+    .toLowerCase()
+    .slice(0, 200);
 }
 
 function normalizeMessagePhase(value) {

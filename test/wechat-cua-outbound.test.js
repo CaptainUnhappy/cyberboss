@@ -103,12 +103,50 @@ function makeClient({ openChat = CHAT, sendLands = true } = {}) {
   return session;
 }
 
-function main() {
-  a_talker_without_a_label_is_a_hard_failure();
-  a_delivered_send_records_the_echo_before_returning();
-  a_failed_send_is_not_recorded_as_an_echo();
-  the_result_vocabulary_matches_the_bridge();
+async function main() {
+  // Every case is awaited: an un-awaited rejection here would print a warning and exit 0,
+  // which is the one way an offline test can lie about a guard existing.
+  await a_talker_without_a_label_is_a_hard_failure();
+  await a_delivered_send_records_the_echo_before_returning();
+  await a_failed_send_is_not_recorded_as_an_echo();
+  await the_result_vocabulary_matches_the_bridge();
+  await the_writer_refuses_when_the_switch_is_off();
+  await a_denied_target_never_reaches_the_driver();
   console.log("all outbound tests passed");
+}
+
+/** The Cua writer is an operator switch, not a fallback: off means off. */
+async function the_writer_refuses_when_the_switch_is_off() {
+  const session = makeClient({ sendLands: true });
+  const refuses = (error) => error.code === "CUA_DISABLED" && error.deliveryUncertain === false;
+  await assert.rejects(
+    sendWeChatCuaText({}, { talker: TALKER, text: "should not be typed", chatLabel: CHAT, session, target: WIN, ledger: new SentLedger() }),
+    refuses,
+    "with CYBERBOSS_ENABLE_WECHAT_CUA off the writer must refuse before touching a window",
+  );
+  await assert.rejects(
+    sendWeChatCuaText({ wechatCuaEnabled: false }, { talker: TALKER, text: "no", chatLabel: CHAT, session, target: WIN }),
+    refuses,
+    "an explicit false is the same as unset",
+  );
+  assert.deepStrictEqual(session.__state.sent, [], "nothing may be typed into the client");
+  console.log("ok   the Cua writer refuses when the switch is off");
+}
+
+/** A denylisted conversation is refused on the wxid AND on the label, before any driver call. */
+async function a_denied_target_never_reaches_the_driver() {
+  const session = makeClient({ sendLands: true });
+  const config = { wechatCuaEnabled: true, wechatDenyTargets: ["wxid_s3178hwvzsl922", "azzy"] };
+  const refused = (error) => error.code === "WECHAT_TARGET_DENIED" && error.deliveryUncertain === false;
+  for (const target of [{ talker: "wxid_s3178hwvzsl922" }, { chatLabel: "Azzy", talker: "wxid_other" }]) {
+    await assert.rejects(
+      sendWeChatCuaText(config, { ...target, text: "no", session, target: WIN, ledger: new SentLedger() }),
+      refused,
+      `a denied target must be refused: ${JSON.stringify(target)}`,
+    );
+  }
+  assert.deepStrictEqual(session.__state.sent, [], "a denied send must not type anything");
+  console.log("ok   a denied target never reaches the Cua driver");
 }
 
 function a_talker_without_a_label_is_a_hard_failure() {
@@ -126,7 +164,7 @@ async function a_delivered_send_records_the_echo_before_returning() {
   const session = makeClient({ sendLands: true });
   const ledger = new SentLedger();
   const text = "hello from cua";
-  const result = await sendWeChatCuaText({}, { talker: TALKER, text, chatLabel: CHAT, session, target: WIN, ledger });
+  const result = await sendWeChatCuaText({ wechatCuaEnabled: true }, { talker: TALKER, text, chatLabel: CHAT, session, target: WIN, ledger });
   assert.strictEqual(result.dispatched, true, `expected dispatch, got ${JSON.stringify(result).slice(0, 240)}`);
   assert.strictEqual(result.verified, true);
   assert.ok(result.localId, "a verified send must carry a localId for the ledger");
@@ -139,7 +177,7 @@ async function a_failed_send_is_not_recorded_as_an_echo() {
   const session = makeClient({ sendLands: false });
   const ledger = new SentLedger();
   const text = "this never lands";
-  const result = await sendWeChatCuaText({}, { talker: TALKER, text, chatLabel: CHAT, session, target: WIN, ledger });
+  const result = await sendWeChatCuaText({ wechatCuaEnabled: true }, { talker: TALKER, text, chatLabel: CHAT, session, target: WIN, ledger });
   assert.strictEqual(result.dispatched, false, "a send that cannot be verified is not dispatched");
   assert.strictEqual(result.verified, false);
   assert.strictEqual(result.localId, "", "no localId for a failed send");
@@ -151,7 +189,7 @@ async function a_failed_send_is_not_recorded_as_an_echo() {
 async function the_result_vocabulary_matches_the_bridge() {
   const session = makeClient({ sendLands: true });
   const text = "vocabulary check";
-  const result = await sendWeChatCuaText({}, { talker: TALKER, text, chatLabel: CHAT, session, target: WIN, ledger: new SentLedger() });
+  const result = await sendWeChatCuaText({ wechatCuaEnabled: true }, { talker: TALKER, text, chatLabel: CHAT, session, target: WIN, ledger: new SentLedger() });
   for (const key of ["dispatched", "verified", "localId"]) {
     assert.ok(key in result, `the bridge contract requires ${key}`);
   }

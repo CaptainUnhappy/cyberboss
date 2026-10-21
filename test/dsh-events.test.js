@@ -88,11 +88,11 @@ test("assistant/message with text maps to runtime.reply.completed", () => {
 });
 
 /**
- * Cyberboss renders `phase: "commentary"` as a 【进度】 message and never lets it
- * close the reply obligation, so the derived phase is what decides whether the
- * user sees interim progress the way the Codex runtime produces it. DSH has no
- * phase field, so it is derived from whether the same message also asks for a
- * tool call.
+ * Cyberboss renders `phase: "commentary"` as a normal progress bubble and never
+ * lets it close the reply obligation, so the derived phase is what decides
+ * whether the user sees interim progress the way the Codex runtime produces it.
+ * DSH has no phase field, so it is derived from whether the same message also
+ * asks for a tool call.
  */
 test("assistant/message with text and a tool call is commentary, not a final answer", () => {
   const events = mapDshSessionEvent(sessionEvent("s1", {
@@ -104,12 +104,15 @@ test("assistant/message with text and a tool call is commentary, not a final ans
         role: "assistant",
         content: [
           { type: "reasoning", text: "thinking" },
-          { type: "text", text: "【进度】改用公共 API 读取仓库说明" },
+          { type: "text", text: "改用公共 API 读取仓库说明" },
           {
             type: "tool-call",
             id: "call_00_progress",
             name: "pwsh",
-            arguments: JSON.stringify({ command: "gh api repos/x/y" }),
+            arguments: JSON.stringify({
+              command: "gh api repos/x/y",
+              description: "读取仓库说明",
+            }),
           },
         ],
         id: "msg-progress",
@@ -120,10 +123,14 @@ test("assistant/message with text and a tool call is commentary, not a final ans
   assert.ok(reply, "the interim note must still be delivered");
   assert.equal(reply.payload.phase, "commentary",
     "a message that still asks for a tool call cannot be the final answer");
-  assert.equal(reply.payload.text, "【进度】改用公共 API 读取仓库说明",
+  assert.equal(reply.payload.text, "改用公共 API 读取仓库说明",
     "reasoning blocks must not leak into the progress text");
   const tool = events.find((event) => event.type === "runtime.tool.started");
   assert.ok(tool, "the tool call in the same message must still be reported");
+  assert.equal(events[0].type, "runtime.reply.completed",
+    "the model's sentence must reach the chat before the tool-derived fallback");
+  assert.equal(tool.payload.toolDescription, "读取仓库说明",
+    "the tool's own description is the preferred fallback detail");
 });
 
 test("a commentary phase never appears without a tool call in the same message", () => {

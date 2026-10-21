@@ -1780,6 +1780,17 @@ class SnapshotReader:
                 pass
             self._reader = None
 
+    def drop_private_snapshots(self) -> None:
+        """退出前删掉本进程独占的明文快照副本（被强杀时留给按 pid 清理）。"""
+        reader = self._reader
+        if reader is None:
+            return
+        try:
+            reader.drop_private_snapshots()
+        except Exception:  # noqa: BLE001
+            pass
+        self._reader = None
+
     # ── queries ─────────────────────────────────────────────────────
 
     def sessions(self, *, max_age: float = 2.0) -> list[dict]:
@@ -2030,6 +2041,49 @@ def acquire_reader_lock(reader: SnapshotReader):
         return None
 
 
+def prune_dead_snapshots(cache_dir: Path) -> None:
+    """删掉死进程留下的私有快照与半成品（``<name>.pid<PID>``、``<name>.<PID>.part``）。
+
+    进程被强杀时不会清理自己：2026-10-14 的现场里 ``.part`` 堆了几十个（每个
+    659 KB），私有副本还会让后来者以为"快照被占着"。判据是"写下它的那个进程还
+    在不在，而且还有可能是个读库进程"——pid 会被复用，所以"pid 活着"不够：只有
+    它现在仍然是个 python 解释器时才放过（否则就是死 reader 留下的、被复用了
+    pid 的垃圾）。文件内容、时间戳都不必信。任何异常都只降级成"没清"，不拖垮
+    读库。
+    """
+    if reader_lock is None:
+        return
+    try:
+        table = reader_lock.snapshot_processes()
+    except Exception:  # noqa: BLE001
+        return
+    if not table:
+        return
+    self_exe = Path(sys.executable or "python").name
+    pattern = re.compile(r"\.(?:pid)?(\d+)(?:\.part)?$")
+    for entry in cache_dir.iterdir():
+        try:
+            if not entry.is_file():
+                continue
+        except OSError:
+            continue
+        match = pattern.search(entry.name)
+        if not match:
+            continue
+        try:
+            pid = int(match.group(1))
+        except ValueError:
+            continue
+        owner = table.get(pid)
+        if owner is not None and reader_lock.is_our_python(owner, self_exe):
+            continue
+        try:
+            entry.unlink()
+            log(f"removed a dead process's snapshot file: {entry.name}")
+        except OSError:
+            pass
+
+
 def serve(reader: SnapshotReader) -> int:
     """常驻服务的外壳：登记 → 跑请求循环 → 摘牌。
 
@@ -2038,13 +2092,19 @@ def serve(reader: SnapshotReader) -> int:
     ``os.replace`` 上撞 WinError 5，然后各自冻在一份旧快照上，机器人读到的
     是一份不再更新的库（2026-10-13 生产故障的形状）。
     见 scripts/wechat_reader_lock.py。
+
+    登记之外还清一次死进程留下的文件：被强杀的 reader 既不会摘牌也不会删自己
+    的私有副本，堆在那里只会让下一个 reader 更难以判断"这份快照能不能换"。
     """
     lock = acquire_reader_lock(reader)
     try:
+        prune_dead_snapshots(reader_cache_dir(reader))
         return serve_loop(reader, lock)
     finally:
         if lock is not None:
             lock.release()
+        # 退出前删掉本进程独占的副本；共享名那份留给下一个 reader 用。
+        reader.drop_private_snapshots()
 
 
 def serve_loop(reader: SnapshotReader, lock=None) -> int:

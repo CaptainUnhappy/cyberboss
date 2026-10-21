@@ -4,7 +4,7 @@
 /**
  * Does a live DSH turn actually produce commentary-phase replies?
  *
- * Cyberboss renders `phase: "commentary"` as a 【进度】 message. The adapter
+ * Cyberboss renders `phase: "commentary"` as a normal progress bubble. The adapter
  * derives that phase from "this assistant message also asks for a tool call".
  * This probe runs a turn that is certain to use a tool and prints every emitted
  * reply event with its phase, so "the feature is broken" can be told apart from
@@ -68,7 +68,7 @@ const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "cb-dsh-phase-"));
   console.log(`replies=${replies.length} commentary=${commentary.length} final_answer=${finals.length}`);
   console.log(`tools=${events.filter((e) => e.type === "runtime.tool.started").length}`);
   console.log(commentary.length > 0
-    ? "OK: the runtime produced commentary, so 【进度】 should render"
+    ? "OK: the runtime produced commentary, so a normal progress bubble should render"
     : "NO COMMENTARY: the model wrote no interim text before its tool call");
 
   try {

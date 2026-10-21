@@ -159,6 +159,26 @@ test("durable deferral remains visibly unverified for watchdog follow-up", () =>
   assert.equal(store.snapshot().summary.attentionRequiredCount, 1);
 });
 
+test("a turn that spoke and then went silent is attention-required, not silent", () => {
+  // 2026-10-19: the intent opening ("好的，我来看一下这个视频") went out, the final answer was
+  // {"action":"silent"}, and the chat ended on the promise. That is not a receipt-only
+  // silence - it has to stay visible even though delivery itself was fine.
+  const { store } = fixture();
+  const obligation = beginFixture(store).entry;
+  store.markTurnAccepted(obligation.id, { threadId: "thread-1", turnId: "turn-1" });
+
+  store.markPromisedSilent(obligation.id, { closingDelivered: true });
+
+  const promised = store.get(obligation.id);
+  assert.equal(promised.status, "suppressed");
+  assert.equal(promised.terminalOutcome, "promised_silent");
+  assert.equal(promised.deliveryCertainty, "certain");
+  const summary = store.snapshot().summary;
+  assert.equal(summary.suppressedCount, 0, "explicit_silent keeps its own meaning");
+  assert.equal(summary.promisedSilentCount, 1);
+  assert.equal(summary.attentionRequiredCount, 1);
+});
+
 test("a late verified ledger echo reconciles the same terminal uncertain delivery", () => {
   let nowMs = Date.parse("2026-09-02T08:36:44.000Z");
   const { store } = fixture({ now: () => nowMs });

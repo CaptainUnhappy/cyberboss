@@ -37,32 +37,184 @@ function echoDecider(event, { prefix = "echo: " } = {}) {
  * with a message ledger; a UIA reader has less information than a database
  * reader, so the guard has to be at least as strict.
  */
+// Measured 2026-10-19: an outgoing picture written locally at 00:12:22 carried create_time
+// 00:12:37 - 14.5 s AHEAD of the local clock (the row is stamped from the server side). A
+// 15 s window therefore sat one second away from never matching its own row. The upper bound
+// is now the media TTL itself (the expectation cannot outlive it anyway); what keeps a
+// stranger row out is the size gate plus consume-once, not the clock.
+const MEDIA_WINDOW_MS = 120_000;
+const MEDIA_PAST_TOLERANCE_MS = 5_000;
+
 class SentLedger {
-  constructor({ ttlMs = 10 * 60_000 } = {}) {
+  constructor({
+    ttlMs = 10 * 60_000,
+    mediaTtlMs = 120_000,
+    mediaWindowMs = MEDIA_WINDOW_MS,
+    mediaPastToleranceMs = MEDIA_PAST_TOLERANCE_MS,
+    now = Date.now,
+  } = {}) {
     this.ttlMs = ttlMs;
+    this.mediaTtlMs = mediaTtlMs;
+    this.mediaWindowMs = mediaWindowMs;
+    this.mediaPastToleranceMs = mediaPastToleranceMs;
+    this.now = now;
     this.entries = new Map(); // peer -> [{ text, at }]
+    // Pictures and video cannot be attributed by text: the database reader reports an empty
+    // body and files the picture under a hash of the payload it stored, which the sender never
+    // sees (measured 2026-10-18: source md5 2f3397a3..., stored 59649bf2...). They get an
+    // EXPECTATION instead of a bare token: who, when, and (when known) how big.
+    this.media = new Map(); // peer -> [{ kind, sentAtMs, sizeHint, at }]
+    // Rows already attributed get a stable id, so a second look at the same row (an image
+    // upgrade, a replay after restart) never has to spend another expectation.
+    this.localIds = new Map(); // peer -> [{ localId, at }]
   }
 
   record(peer, text) {
     const list = this.entries.get(peer) || [];
-    list.push({ text: String(text), at: Date.now() });
-    this.entries.set(peer, list.filter((e) => Date.now() - e.at < this.ttlMs));
+    list.push({ text: String(text), at: this.now() });
+    this.entries.set(peer, list.filter((e) => this.now() - e.at < this.ttlMs));
+  }
+
+  /**
+   * Register a media send BEFORE it is dispatched.
+   *
+   * Registering first is what makes sentAtMs a usable lower bound: the row the client writes
+   * cannot carry a creation time earlier than the moment we handed the path over (same clock),
+   * and a row that does is not ours.
+   */
+  expectMedia(peer, { kind = 'image', sentAtMs = 0, sizeHint = '' } = {}) {
+    const at = this.now();
+    const list = this.media.get(peer) || [];
+    list.push({
+      kind: String(kind),
+      sentAtMs: Number(sentAtMs) > 0 ? Number(sentAtMs) : at,
+      sizeHint: String(sizeHint || ''),
+      at,
+    });
+    this.media.set(peer, list.filter((e) => at - e.at < this.mediaTtlMs));
+  }
+
+  /** Drop the newest expectation of this kind - a send that failed must not swallow a row. */
+  revokeMedia(peer, { kind = 'image' } = {}) {
+    const list = this.media.get(peer);
+    if (!list || !list.length) return false;
+    const wanted = String(kind);
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      if (list[i].kind === wanted) {
+        list.splice(i, 1);
+        this.media.set(peer, list);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Spend the expectation this outgoing media row belongs to, if there is one.
+   *
+   * Three gates, weakest to strongest: kind, then the ROW's creation time (it must fall inside
+   * [sentAt - tolerance, sentAt + window]), then - for an ORIGINAL picture only - the size.
+   * Preview rows are WeChat's thumbnail and are exempt from the size gate by construction.
+   *
+   * @returns {object|null} the matched expectation (truthy) or null.
+   */
+  consumeMedia(peer, { kind = 'image', atMs = 0, sizeHint = '', quality = '' } = {}) {
+    const list = this.media.get(peer);
+    if (!list || !list.length) return null;
+    const now = this.now();
+    const live = list.filter((e) => now - e.at < this.mediaTtlMs);
+    const wanted = String(kind);
+    const rowAt = Number(atMs) > 0 ? Number(atMs) : 0;
+    const rowSize = String(sizeHint || '');
+    const index = live.findIndex((entry) => {
+      if (entry.kind !== wanted) return false;
+      if (rowAt) {
+        const earliest = entry.sentAtMs - this.mediaPastToleranceMs;
+        const latest = entry.sentAtMs + this.mediaWindowMs;
+        if (rowAt < earliest || rowAt > latest) return false;
+      }
+      if (String(quality) === 'original' && rowSize && entry.sizeHint && rowSize !== entry.sizeHint) {
+        return false;
+      }
+      return true;
+    });
+    if (index < 0) {
+      this.media.set(peer, live);
+      return null;
+    }
+    const matched = live.splice(index, 1)[0];
+    this.media.set(peer, live);
+    return matched;
+  }
+
+  /** Remember a row id this bot produced, so re-reads of it stay attributed. */
+  recordLocalId(peer, localId) {
+    const value = String(localId ?? '').trim();
+    if (!value) return;
+    const list = this.localIds.get(peer) || [];
+    list.push({ localId: value, at: this.now() });
+    this.localIds.set(peer, list.filter((e) => this.now() - e.at < this.ttlMs));
+  }
+
+  /** Was this exact row produced by us? Exact across upgrades and replays. */
+  matchesLocalId(peer, localId) {
+    const value = String(localId ?? '').trim();
+    if (!value) return false;
+    const list = this.localIds.get(peer);
+    if (!list || !list.length) return false;
+    const now = this.now();
+    const live = list.filter((e) => now - e.at < this.ttlMs);
+    this.localIds.set(peer, live);
+    return live.some((e) => e.localId === value);
+  }
+
+  /** Plain snapshot of the pending expectations, for the on-disk warm start. */
+  exportMediaExpectations() {
+    const now = this.now();
+    const out = [];
+    for (const [peer, list] of this.media.entries()) {
+      for (const entry of list) {
+        if (now - entry.at >= this.mediaTtlMs) continue;
+        out.push({ peer, kind: entry.kind, sentAtMs: entry.sentAtMs, sizeHint: entry.sizeHint, at: entry.at });
+      }
+    }
+    return out;
+  }
+
+  /** Restore expectations read from disk; expired entries are dropped, not trusted. */
+  importMediaExpectations(entries) {
+    const now = this.now();
+    let loaded = 0;
+    for (const entry of Array.isArray(entries) ? entries : []) {
+      const peer = String(entry?.peer || '').trim();
+      if (!peer) continue;
+      const at = Number(entry.at || 0) || now;
+      if (now - at >= this.mediaTtlMs) continue;
+      const list = this.media.get(peer) || [];
+      list.push({
+        kind: String(entry.kind || 'image'),
+        sentAtMs: Number(entry.sentAtMs || 0) || at,
+        sizeHint: String(entry.sizeHint || ''),
+        at,
+      });
+      this.media.set(peer, list);
+      loaded += 1;
+    }
+    return loaded;
   }
 
   /** True when this peer's current preview is something we recently sent. */
   matches(peer, preview) {
     const list = this.entries.get(peer);
     if (!list || !list.length) return false;
-    const now = Date.now();
+    const now = this.now();
     const live = list.filter((e) => now - e.at < this.ttlMs);
     this.entries.set(peer, live);
-    const text = String(preview || "").trim();
+    const text = String(preview || '').trim();
     if (!text) return false;
     return live.some((e) => e.text === text || e.text.startsWith(text) || text.startsWith(e.text));
   }
-}
-
-/**
+}/**
  * One pass over the inbox.
  *
  * @param {object} options

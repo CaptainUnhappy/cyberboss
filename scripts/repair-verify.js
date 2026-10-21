@@ -27,6 +27,8 @@ const path = require("path");
 
 const { readConfig } = require("../src/core/config");
 const { sendAccountText } = require("./shared-account-send");
+const { sendWeChatBridgeText } = require("../src/integrations/wechat-bridge/outbound");
+const { WechatDbWorker } = require("../src/integrations/wechat-db/worker");
 const os = require("node:os");
 
 const PROJECT_ROOT = path.resolve(__dirname, "..");
@@ -101,23 +103,25 @@ function newestVerifyReportMs() {
   }
 }
 
-async function getMessages(baseUrl, token, talker, timeoutMs) {
-  const now = Math.floor(Date.now() / 1000);
-  const url = `${baseUrl}/api/v1/messages?talker=${encodeURIComponent(talker)}&limit=50&start=${now - 900}&end=${now}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(url, {
-      headers: { Authorization: `Bearer ${token}` },
-      signal: controller.signal,
-    });
-    if (!response.ok) throw new Error(`messages HTTP ${response.status}`);
-    const payload = await response.json();
-    return Array.isArray(payload?.messages) ? payload.messages : [];
-  } finally {
-    clearTimeout(timer);
-  }
+/**
+ * Read the last `limit` rows of one conversation straight from the WeChat database.
+ *
+ * This replaced the WeFlow `/api/v1/messages` leg: on this deployment WeFlow's native
+ * component answers HTTP 500 `{error: -101}` for every talker, so two repair rounds in a row
+ * could not certify a healthy service. The bot already reads this same database, so judging
+ * the round trip here means judging the channel the user actually gets replies on.
+ */
+async function readChatMessages(worker, talker, limit = 50) {
+  const payload = await worker.snapshots({ chats: [talker], limit });
+  const chats = Array.isArray(payload?.chats) ? payload.chats : [];
+  const chat = chats.find((entry) => [entry?.chatUsername, entry?.talker, entry?.displayName, entry?.chat]
+    .map((value) => String(value || "").trim())
+    .includes(talker)) || chats[0];
+  return Array.isArray(chat?.messages) ? chat.messages : [];
 }
+
+/** Silence the reader's own chatter; only its answers matter here. */
+const quietLogger = { info() {}, warn() {}, error() {}, debug() {}, log() {} };
 
 function messageText(message) {
   if (!message) return "";
@@ -136,6 +140,41 @@ function isOutgoingMessage(message) {
   const flag = message.isSend ?? message.is_send;
   if (flag === true || flag === 1 || flag === "1") return true;
   return String(message.direction || "").trim().toLowerCase() === "outgoing";
+}
+
+/**
+ * Send the trigger over the transport this deployment actually uses.
+ *
+ * `CYBERBOSS_WECHAT_SEND_BACKEND=bridge` means the injected wx_hook_bridge inside the WeChat
+ * client is the writer. `shared-account-send` still speaks the retired WeFlow/UIA bridge
+ * (`fetch failed` on 8776) and CUA, so with CUA disabled every verification died on its send
+ * leg - two repair rounds in a row reported `ok:false` for that reason alone. The bridge wants
+ * an id-shaped recipient, which is exactly what `CYBERBOSS_REPAIR_VERIFY_CHAT` holds.
+ *
+ * @returns {Promise<{transport: string, dispatched: boolean, status: number, localId: string, raw: object, verificationError?: string}>}
+ */
+async function sendTrigger({ config, bridgeBaseUrl, talker, contact, chatLabel, text, timeoutSeconds }) {
+  const backend = String(process.env.CYBERBOSS_WECHAT_SEND_BACKEND || "").trim().toLowerCase();
+  if (backend === "bridge") {
+    const result = await sendWeChatBridgeText({}, {
+      text,
+      talker,
+      contact,
+      chatLabel,
+      messageKind: "repair_verify_trigger",
+      idempotencyKey: `repair-verify:${Date.now()}`,
+      timeoutMs: Math.max(5_000, Number(timeoutSeconds || 120) * 1_000),
+    });
+    return {
+      transport: result.provider || "wechat-bridge",
+      dispatched: result.dispatched === true,
+      status: result.dispatched === true ? 200 : 0,
+      localId: result.localId || "",
+      raw: result,
+      verificationError: result.dispatched === true ? "" : String(result.message || ""),
+    };
+  }
+  return sendAccountText({ config, bridgeBaseUrl, talker, contact, chatLabel, text, timeoutSeconds });
 }
 
 async function main() {
@@ -165,8 +204,8 @@ async function main() {
   // same receipt either way. See `.agents/notes/implemented/process/2026-10-09-self-check-tools-move-to-cua-transport.md`.
   const sendConfig = loadSendConfig();
   const bridgeBaseUrl = String(process.env.CYBERBOSS_WEFLOW_BRIDGE_BASE_URL || "").trim().replace(/\/+$/, "");
-  const weflowBaseUrl = normalizeBaseUrl(process.env.CYBERBOSS_WEFLOW_BASE_URL, "CYBERBOSS_WEFLOW_BASE_URL");
-  const token = requiredEnv("CYBERBOSS_WEFLOW_TOKEN");
+  // The read leg no longer needs WeFlow; keep the URL only for the report's provenance.
+  const weflowBaseUrl = String(process.env.CYBERBOSS_WEFLOW_BASE_URL || "").trim().replace(/\/+$/, "");
   // Where the verification round trip lands.
   //
   // It used to be hard-wired to the main inbox chat (`CYBERBOSS_WEFLOW_INBOX_CHAT`), so
@@ -193,10 +232,21 @@ async function main() {
   const text = args.text
     || `[test] 服务已重启完成，这是一条验证消息 ${runId}。请简短回复，并原样包含标记：${marker}`;
 
-  const result = { runId, marker, talker, contact, bridgeBaseUrl, weflowBaseUrl, dispatched: false, replySeen: false, ok: false };
+  const result = {
+    runId,
+    marker,
+    talker,
+    contact,
+    bridgeBaseUrl,
+    weflowBaseUrl,
+    readTransport: "wechat-db",
+    dispatched: false,
+    replySeen: false,
+    ok: false,
+  };
   fs.mkdirSync(STATE_DIR, { recursive: true });
 
-  const send = await sendAccountText({
+  const send = await sendTrigger({
     config: sendConfig,
     bridgeBaseUrl,
     talker,
@@ -247,23 +297,37 @@ async function main() {
       return true;
     };
     const deadline = Date.now() + args.timeoutMs;
-    while (Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
-      let messages = [];
-      try {
-        messages = await getMessages(weflowBaseUrl, token, talker, 15_000);
-      } catch (error) {
-        result.detail = `reader error: ${error.message}`;
-        continue;
+    // One long-lived reader: the first snapshots call pays the decrypt, every later poll
+    // costs milliseconds. `stop()` in the finally keeps it from outliving this run.
+    const worker = new WechatDbWorker({
+      pythonCommand: process.env.CYBERBOSS_WECHAT_DB_PYTHON || "python",
+      logger: quietLogger,
+    });
+    try {
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+        let messages = [];
+        try {
+          messages = await readChatMessages(worker, talker);
+        } catch (error) {
+          result.detail = `reader error: ${error.message}`;
+          continue;
+        }
+        const hit = messages.find(isRepairReply);
+        if (hit) {
+          result.replySeen = true;
+          result.ok = true;
+          result.reply = messageText(hit).slice(0, 500);
+          result.replyLocalId = hit.localId ?? "";
+          result.replyAt = hit.timestamp || "";
+          break;
+        }
       }
-      const hit = messages.find(isRepairReply);
-      if (hit) {
-        result.replySeen = true;
-        result.ok = true;
-        result.reply = messageText(hit).slice(0, 500);
-        result.replyLocalId = hit.localId ?? "";
-        result.replyAt = hit.timestamp || "";
-        break;
+    } finally {
+      try {
+        await worker.stop({ graceMs: 800 });
+      } catch {
+        worker.kill("verify finished");
       }
     }
     if (!result.ok) result.detail = result.detail || `no reply containing ${marker} within ${Math.round(args.timeoutMs / 1000)}s`;

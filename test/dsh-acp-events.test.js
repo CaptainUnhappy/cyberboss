@@ -6,6 +6,7 @@ const {
   buildPermissionResponse,
   mapPermissionDecision,
   mapPermissionRequest,
+  readToolDescription,
   selectPermissionOption,
 } = require("../src/adapters/runtime/dsh-acp/events");
 
@@ -41,7 +42,7 @@ test("text written before a tool call is interim, not the answer", () => {
       toolCallId: "call-1",
       title: "bash",
       kind: "execute",
-      rawInput: { command: "git status" },
+      rawInput: { command: "git status", description: "看一下现在的改动" },
     },
   });
 
@@ -53,10 +54,17 @@ test("text written before a tool call is interim, not the answer", () => {
   assert.equal(events[1].payload.itemId, "call-1");
   assert.equal(events[1].payload.toolType, "bash");
   assert.equal(events[1].payload.command, "git status");
+  assert.equal(events[1].payload.toolDescription, "看一下现在的改动");
   assert.equal(mapper.pendingToolCalls.get("call-1").name, "bash");
 
   const final = mapper.finish();
   assert.deepEqual(final.map((event) => event.type), ["runtime.turn.completed"]);
+});
+
+test("a JSON-string tool input still exposes its human description", () => {
+  assert.equal(readToolDescription({ rawInput: '{"description":"读取仓库说明"}' }), "读取仓库说明");
+  assert.equal(readToolDescription({ rawInput: "not json" }), "");
+  assert.equal(readToolDescription({ rawInput: { description: "改一处配置" } }), "改一处配置");
 });
 
 test("reply item ids are stable per turn and unique per flush", () => {

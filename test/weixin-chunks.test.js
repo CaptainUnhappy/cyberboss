@@ -106,17 +106,17 @@ test("chunkReplyTextForWeixin keeps an ordinary multi-paragraph reply in one bub
   assert.deepEqual(chunks, [text]);
 });
 
-test("channel delivery adds the progress prefix after chunking", () => {
+test("progress is delivered as an ordinary bubble without a prefix", () => {
   const chunks = buildWeixinDeliveryChunks({
-    text: "进度正文".repeat(2_000),
+    text: "在跑测试，稍等".repeat(2_000),
     messageKind: "progress",
     preserveBlock: true,
   });
 
   assert.ok(chunks.length > 1);
-  assert.ok(chunks.every((chunk) => chunk.startsWith("【进度】 ")));
+  assert.ok(chunks.every((chunk) => !chunk.includes("【进度】")));
   assert.ok(chunks.every((chunk) => chunk.length <= 4_000));
-  assert.ok(chunks.every((chunk) => !chunk.slice("【进度】 ".length).includes("【进度】")));
+  assert.ok(chunks[0].startsWith("在跑测试"));
 });
 
 test("ordinary channel delivery keeps final reply text undecorated", () => {

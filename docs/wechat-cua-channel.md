@@ -1,5 +1,11 @@
 # 微信个人号通道（Cua Driver）
 
+> **状态（2026-10-16）：CUA 写侧在本部署已关闭**（`CYBERBOSS_ENABLE_WECHAT_CUA=false`，驱动守护进程也停了）。
+> 原因：CUA 按**窗口**操作，而本机多开两个微信实例（Ally / Azzy，同一个 `Weixin.exe`），窗口记录里没有账号 ——
+> 回执曾落到 Azzy 那个实例上。写侧现在走注入桥，CUA 只在显式重开时才可用（多实例下还要 pin `CYBERBOSS_CUA_WINDOW_PID`）。
+> 决策与守卫见 [CUA 关掉，azzy 不再是服务可操作对象](../.agents/notes/implemented/bug-fix/2026-10-16-cua-disabled-and-azzy-off-limits.md)。
+> 下面这篇是**通道能力与坑**的说明，仍然有效；读它的时候把"当前方案"理解为"重开 CUA 时的那套方案"。
+
 这个仓库有两条渠道，彼此独立、都默认关闭：
 
 | 渠道 | 是什么 | 需要什么 |

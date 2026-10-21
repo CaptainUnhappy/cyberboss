@@ -50,6 +50,26 @@ function describeToolCall(toolCall) {
   return normalizeText(toolCall?.title);
 }
 
+/** The human sentence a tool call carries, when the agent supplies one. */
+function readToolDescription(update) {
+  const rawInput = update?.rawInput;
+  if (typeof rawInput === "string" && rawInput.trim()) {
+    try {
+      const parsed = JSON.parse(rawInput);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return normalizeText(parsed.description);
+      }
+    } catch {
+      return "";
+    }
+    return "";
+  }
+  if (rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)) {
+    return normalizeText(rawInput.description);
+  }
+  return "";
+}
+
 function buildCommandTokens({ toolName = "", command = "" } = {}) {
   const tokens = [];
   const normalizedTool = normalizeText(toolName);
@@ -141,6 +161,9 @@ class AcpTurnMapper {
           itemId: callId,
           toolType: toolCall.name,
           command: describeToolCall(update),
+          // Progress narration prefers the agent's own description over the raw
+          // command; the command is only a short-context fallback.
+          toolDescription: readToolDescription(update),
         },
       });
       return events;
@@ -270,6 +293,7 @@ module.exports = {
   FINAL_PHASE,
   buildPermissionResponse,
   describeToolCall,
+  readToolDescription,
   mapPermissionDecision,
   mapPermissionRequest,
   selectPermissionOption,
