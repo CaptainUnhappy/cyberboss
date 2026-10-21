@@ -584,3 +584,64 @@ test("turn capabilities report the ACP agent's advertised image support", async 
     toolImageRead: false,
   });
 });
+
+test("a prompt refused because another turn is in flight waits instead of failing the chat", async () => {
+  const state = makeState();
+  const fake = makeFakeClient();
+  const adapter = makeAdapter(state, fake, {
+    dshPromptBusyRetryBaseMs: 1,
+    dshPromptBusyRetryMaxMs: 2,
+    dshPromptBusyCancelAfterMs: 60_000,
+    dshPromptBusyWaitMs: 5_000,
+  });
+  let attempts = 0;
+  fake.client.prompt = async () => {
+    attempts += 1;
+    if (attempts <= 2) {
+      throw new Error("Invalid params: a prompt is already in flight for this session");
+    }
+    return { stopReason: "end_turn" };
+  };
+
+  const turn = await adapter.sendTurn({
+    bindingKey: bindingKeyOf(adapter),
+    workspaceRoot: state.workspace,
+    text: "还在吗",
+    metadata: { conversationKey: "weflow:busy-retry" },
+  });
+
+  assert.equal(turn.threadId, "srv-1");
+  assert.equal(attempts, 3, "the refusal must be retried, not surfaced as a failed turn");
+  assert.equal(
+    fake.calls.filter((call) => call.method === "notify:session/cancel").length,
+    0,
+    "a short busy window is waited out without cancelling anybody",
+  );
+});
+
+test("a session that never stops reporting in-flight is cancelled once and then given up", async () => {
+  const state = makeState();
+  const fake = makeFakeClient();
+  const adapter = makeAdapter(state, fake, {
+    dshPromptBusyRetryBaseMs: 1,
+    dshPromptBusyRetryMaxMs: 2,
+    dshPromptBusyCancelAfterMs: 5,
+    dshPromptBusyWaitMs: 40,
+  });
+  fake.client.prompt = async () => {
+    throw new Error("Invalid params: a prompt is already in flight for this session");
+  };
+
+  await assert.rejects(
+    adapter.sendTurn({
+      bindingKey: bindingKeyOf(adapter),
+      workspaceRoot: state.workspace,
+      text: "在吗",
+      metadata: { conversationKey: "weflow:busy-forever" },
+    }),
+    /already in flight/i,
+  );
+  const cancels = fake.calls.filter((call) => call.method === "notify:session/cancel");
+  assert.equal(cancels.length, 1, "an orphan turn is cancelled exactly once, not on every retry");
+  assert.equal(cancels[0].params.sessionId, "srv-1");
+});

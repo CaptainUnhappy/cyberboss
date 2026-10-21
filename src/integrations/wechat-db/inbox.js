@@ -29,6 +29,16 @@ const MAX_SEEN_IDS = 2_000;
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const DEFAULT_HISTORY_LIMIT = 50;
 const DEFAULT_REPLAY_LIMIT = 20;
+/**
+ * How long one delivery may hold the poll.
+ *
+ * Measured 2026-10-20: `await this.onMessage` ran the whole runtime turn inline,
+ * so a wedged DSH session turned ONE poll into 62 minutes
+ * (`slow poll costMs=3755292`) and every watched chat went unread for that hour.
+ * The turn keeps running in the background: the mailbox must not wait for it.
+ */
+const DEFAULT_DELIVERY_ACCEPT_TIMEOUT_MS = 30_000;
+const SLOW_DELIVERY = Symbol("slow-delivery");
 
 class WechatDbInboxSource {
   /**
@@ -68,6 +78,8 @@ class WechatDbInboxSource {
     // not somebody typing. Left undefined so `config.selfManualMaxAgeMs` (the
     // constructor already receives the whole config) can supply it.
     selfManualMaxAgeMs,
+    // 0 disables the bound (kept for tests that assert the old inline behaviour).
+    deliveryAcceptTimeoutMs = DEFAULT_DELIVERY_ACCEPT_TIMEOUT_MS,
   } = {}) {
     if (typeof onMessage !== "function") {
       throw new Error("WechatDbInboxSource needs an onMessage callback");
@@ -125,6 +137,7 @@ class WechatDbInboxSource {
     this.selfManualMaxAgeMs = configuredSelfManualMaxAge === 0
       ? 0
       : toInt(configuredSelfManualMaxAge ?? DEFAULT_UNCERTAIN_MATCH_WINDOW_MS);
+    this.deliveryAcceptTimeoutMs = Math.max(0, toInt(deliveryAcceptTimeoutMs));
     this.stats = {
       polls: 0,
       delivered: 0,
@@ -136,6 +149,9 @@ class WechatDbInboxSource {
       // Outgoing rows the ledger no longer claims and that are too old to be
       // somebody typing in the account: dropped instead of answered.
       skippedStaleSelfManual: 0,
+      // Deliveries that outlived the poll budget and were left running in the
+      // background instead of blocking the mailbox.
+      slowDeliveries: 0,
       lastPollMs: 0,
       // Detection lag: how long after WeChat stored a row the inbox noticed it.
       lastLagMs: 0,
@@ -736,6 +752,58 @@ class WechatDbInboxSource {
     this.imageUpgradeAt.set(key, Date.now());
   }
 
+  /**
+   * Hand one row to the app without letting a slow turn hold the mailbox.
+   *
+   * The app's handler returns when the turn is `accepted` in practice, but the
+   * promise it returns can stay pending for the whole runtime turn (and, on
+   * 2026-10-20, for 62 minutes behind a wedged session). A poll that awaited it
+   * stalled every watched chat, and the deferred reader timeouts fired in a burst
+   * the moment it unblocked - which looked like a "reader problem" and was not.
+   *
+   * Past the budget the poll treats the row as accepted and keeps the turn's
+   * promise alive for its own error reporting. `false` (the app's "ask me again
+   * later") still reaches the caller when it arrives in time.
+   */
+  async deliverToApp(envelope, chatSnapshot, meta = {}) {
+    const delivered = Promise.resolve().then(() => this.onMessage(envelope, chatSnapshot, meta));
+    const timeoutMs = this.deliveryAcceptTimeoutMs;
+    if (!(timeoutMs > 0)) {
+      return delivered;
+    }
+    let timer = null;
+    try {
+      const raced = await Promise.race([
+        delivered,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(SLOW_DELIVERY), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      if (raced !== SLOW_DELIVERY) {
+        return raced;
+      }
+      this.stats.slowDeliveries += 1;
+      this.logger.warn?.(
+        `[cyberboss] wechat-db inbox delivery still running after ${timeoutMs}ms; `
+        + `poll continues instead of waiting for the turn`
+      );
+      delivered.then(
+        (value) => this.logger.warn?.(
+          `[cyberboss] wechat-db slow delivery settled accepted=${value !== false}`
+        ),
+        (error) => this.logger.error?.(
+          `[cyberboss] wechat-db slow delivery failed: ${error instanceof Error ? error.message : String(error)}`
+        ),
+      ).catch(() => {});
+      return true;
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
   /** One poll: read every watched chat, hand new rows to the app. */
   async pollOnce() {
     if (!await this.isReady()) {
@@ -769,7 +837,7 @@ class WechatDbInboxSource {
     const replayIds = firstSnapshot && this.replayOnStart
       ? new Set(collectIncoming(snapshots).slice(-this.replayLimit).map((item) => item.message.id))
       : new Set();
-    const batch = collectBatch(snapshots, (peer, text) => this.isOwnEcho(peer, text));
+    const batch = collectBatch(snapshots, (peer, message) => this.isOwnEchoRow(peer, message));
     let processed = 0;
 
     // EVERY picture that is still a preview goes on the watch list - not just the
@@ -802,7 +870,7 @@ class WechatDbInboxSource {
         continue;
       }
       const lagMs = item.message.timestamp ? Date.now() - item.message.timestamp * 1000 : 0;
-      const accepted = await this.onMessage(
+      const accepted = await this.deliverToApp(
         buildEnvelope(item.message, item),
         item.chatSnapshot,
         { lagMs },
@@ -863,7 +931,14 @@ class WechatDbInboxSource {
       if (seen.has(message.id)) {
         continue;
       }
-      const ownEcho = item.echo;
+      const staleSelf = isStaleSelfManual(message, { maxAgeMs: this.selfManualMaxAgeMs });
+      const deliverable = isDeliverable(message, { firstSnapshot, replayIds });
+      // Media attribution happens HERE, once per unseen row - never in collectBatch, which
+      // rebuilds every poll and would spend the next picture's token on the previous row.
+      const ownEcho = item.echo
+        || (deliverable && !staleSelf
+          && normalizeText(message?.direction) === "outgoing"
+          && this.consumeMediaEcho(peer, message));
       if (ownEcho) {
         this.stats.suppressed += 1;
       }
@@ -876,7 +951,7 @@ class WechatDbInboxSource {
       //
       // A real same-account manual input arrives within seconds, so a row this
       // old is dropped rather than answered. `selfManualMaxAgeMs: 0` disables it.
-      if (!ownEcho && isStaleSelfManual(message, { maxAgeMs: this.selfManualMaxAgeMs })) {
+      if (!ownEcho && staleSelf) {
         this.stats.skippedStaleSelfManual += 1;
         this.rememberSeen(message.id);
         seen.add(message.id);
@@ -887,7 +962,7 @@ class WechatDbInboxSource {
         );
         continue;
       }
-      const shouldDispatch = !ownEcho && isDeliverable(message, { firstSnapshot, replayIds });
+      const shouldDispatch = !ownEcho && deliverable;
       if (shouldDispatch) {
         if (this.isAwaitingImageUpgrade(message)) {
           // Delivered once already (with its acknowledgement) and still waiting for
@@ -908,7 +983,7 @@ class WechatDbInboxSource {
           this.stats.lastLagMs = lagMs;
           this.stats.maxLagMs = Math.max(this.stats.maxLagMs || 0, lagMs);
         }
-        const accepted = await this.onMessage(buildEnvelope(message, { peer, talker }), item.chatSnapshot, { lagMs });
+        const accepted = await this.deliverToApp(buildEnvelope(message, { peer, talker }), item.chatSnapshot, { lagMs });
         if (accepted === false) {
           // Not accepted means "ask me again later" (no reply route yet, the
           // ledger has not caught up). Leave it unseen so the next poll retries
@@ -942,6 +1017,7 @@ class WechatDbInboxSource {
       this.logger.log?.(
         `[cyberboss] wechat-db inbox stats polls=${this.stats.polls} delivered=${this.stats.delivered} `
         + `suppressed=${this.stats.suppressed} deferred=${this.stats.deferred} errors=${this.stats.errors} `
+        + `slowDeliveries=${this.stats.slowDeliveries} `
         + `lastPollMs=${this.stats.lastPollMs} lastLagMs=${this.stats.lastLagMs} maxLagMs=${this.stats.maxLagMs} `
         + `imageUpgrades=${this.stats.imageUpgrades} imageUpgraded=${this.stats.imageUpgraded} `
         + `imageOriginal=${this.stats.imageOriginal} imageFallback=${this.stats.imageFallback} `
@@ -953,6 +1029,75 @@ class WechatDbInboxSource {
       processed,
       failures: failures.length,
     };
+  }
+
+  /**
+   * Is this outgoing row ours? Exact ids first, then text or file name.
+   *
+   * A row we already attributed is known by `localId`, so an image upgrade or a replay of the
+   * same row never has to spend another expectation.
+   */
+  isOwnEchoRow(peer, message) {
+    const localId = String(message?.localId ?? '').trim();
+    if (localId && this.matchesLocalIdEcho(peer, localId)) {
+      return true;
+    }
+    return this.isOwnEcho(peer, echoTextFor(message));
+  }
+
+  /** Ask the ledger whether this exact row id was produced by us. */
+  matchesLocalIdEcho(peer, localId) {
+    if (!this.ledger || typeof this.ledger.matchesLocalId !== 'function') {
+      return false;
+    }
+    try {
+      return Boolean(this.ledger.matchesLocalId(peer, localId));
+    } catch (error) {
+      this.logger.warn?.('[cyberboss] wechat-db local id check failed: ' + error.message);
+      return false;
+    }
+  }
+
+  /**
+   * Spend the outstanding media expectation this outgoing row belongs to, if any.
+   *
+   * Called from the DELIVERY loop, once per unseen row: the batch is rebuilt on every poll, so
+   * spending there would burn the next picture's expectation on the previous row.
+   *
+   * Three facts go to the ledger - kind, the row's own creation time, and (for an original
+   * picture) the pixel size - because a picture row carries no text and its stored name is a
+   * hash the sender never sees (measured 2026-10-18). On a hit the row id is written back, so
+   * every later look at the same row is exact.
+   */
+  consumeMediaEcho(peer, message) {
+    const kind = normalizeText(message?.kind);
+    if (kind !== 'image' && kind !== 'video') {
+      return false;
+    }
+    if (!this.ledger || typeof this.ledger.consumeMedia !== 'function') {
+      return false;
+    }
+    const rowSize = normalizeText(message?.imageSize);
+    const sizeHint = /^[0-9]+x[0-9]+$/.test(rowSize) && rowSize !== '0x0' ? rowSize : '';
+    try {
+      const matched = this.ledger.consumeMedia(peer, {
+        kind,
+        atMs: toInt(message?.timestamp) * 1000,
+        sizeHint,
+        quality: normalizeText(message?.imageQuality),
+      });
+      if (!matched) {
+        return false;
+      }
+      const localId = String(message?.localId ?? '').trim();
+      if (localId && typeof this.ledger.recordLocalId === 'function') {
+        this.ledger.recordLocalId(peer, localId);
+      }
+      return true;
+    } catch (error) {
+      this.logger.warn?.('[cyberboss] wechat-db media echo check failed: ' + error.message);
+      return false;
+    }
   }
 
   /** Is this outgoing row something this bot sent (rather than the operator)? */
@@ -1157,7 +1302,7 @@ function collectBatch(snapshots, isOwnEcho) {
         chatSnapshot,
         peer,
         talker,
-        echo: message.direction === "outgoing" && isOwnEcho(peer, message.text),
+        echo: message.direction === "outgoing" && isOwnEcho(peer, message),
       });
     }
   }
@@ -1165,6 +1310,28 @@ function collectBatch(snapshots, isOwnEcho) {
 }
 
 /** Should this row be handed to the app (as opposed to suppressed or baselined)? */
+/**
+ * What an outgoing row is attributed by.
+ *
+ * Text rows carry their body. A FILE row does not: the reader emits `kind=file` with an empty
+ * body and puts the name in `title` (`scripts/wechat-db-inbox-read.py`:
+ * `text = "" if title else "[文件]"`), and the bridge's file sender records exactly that name in
+ * the echo ledger. Comparing the empty body here therefore never matched, which is how a file the
+ * service itself had just sent came back as operator input and started a stray turn - measured
+ * 2026-10-18 on 柳毓琳: localId=480, "处理中" twice, then two "let me look at this file" replies.
+ *
+ * Only the file kind changes. text/link/image/video keep the existing attribution, so this cannot
+ * move an image echo onto a text entry (images are matched by the ledger's own image rules and by
+ * the local id once the row is verified).
+ */
+function echoTextFor(message) {
+  const kind = normalizeText(message?.kind);
+  if (kind === "file") {
+    return normalizeText(message?.title) || normalizeText(message?.text);
+  }
+  return normalizeText(message?.text);
+}
+
 function isDeliverable(message, { firstSnapshot, replayIds }) {
   return !firstSnapshot || replayIds.has(message.id);
 }
@@ -1326,6 +1493,7 @@ function sleep(ms) {
 module.exports = {
   WechatDbInboxSource,
   buildEnvelope,
+  echoTextFor,
   isStaleSelfManual,
   normalizeSnapshotMessage,
   MAX_SEEN_IDS,

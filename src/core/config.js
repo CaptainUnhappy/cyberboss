@@ -3,17 +3,34 @@ const path = require("path");
 
 const { DEFAULT_MAX_PENDING_AGE_MS } = require("./pending-inbound-store");
 const { DEFAULT_UNCERTAIN_MATCH_WINDOW_MS } = require("../integrations/weflow-message-ledger-store");
+const {
+  assertCanaryTargetAllowed,
+  filterDeniedTargets,
+  parseTargetDenylist,
+} = require("./target-denylist");
 
 function readConfig() {
   const argv = process.argv.slice(2);
   const mode = argv[0] || "";
   const stateDir = process.env.CYBERBOSS_STATE_DIR || path.join(os.homedir(), ".cyberboss");
   const weflowInboxChat = readTextEnv("CYBERBOSS_WEFLOW_INBOX_CHAT");
+  // Objects this bot may never operate - wxids, or the display labels they are addressed by
+  // (see target-denylist.js for the 2026-10-16 incident). The bridge's own denylist is merged
+  // in rather than duplicated, so "the account the hook may not be injected into" and "the
+  // account the bot may not operate" cannot drift apart.
+  const wechatDenyTargets = parseTargetDenylist(
+    readTextEnv("CYBERBOSS_WECHAT_DENY_TARGETS"),
+    readTextEnv("CYBERBOSS_WECHAT_BRIDGE_DENY_WXIDS"),
+  );
   // Inbound scope: one or more chats. Falls back to the legacy single var.
-  const weflowInboxChats = (readTextEnv("CYBERBOSS_WEFLOW_INBOX_CHATS") || weflowInboxChat)
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean);
+  const weflowInboxScope = filterDeniedTargets(
+    (readTextEnv("CYBERBOSS_WEFLOW_INBOX_CHATS") || weflowInboxChat)
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean),
+    wechatDenyTargets,
+  );
+  const weflowInboxChats = weflowInboxScope.kept;
   const weflowCanaryChat = readTextEnv("CYBERBOSS_WEFLOW_CANARY_CHAT");
   const weflowCanaryDisplayName = readTextEnv("CYBERBOSS_WEFLOW_CANARY_DISPLAY_NAME");
   // Display name per chat window, used to name that window's DSH session:
@@ -21,6 +38,35 @@ function readConfig() {
   // are 大号 and which are 小号, so the labels are configuration, not inference.
   const weflowWindowLabels = parseWindowLabels(readTextEnv("CYBERBOSS_WEFLOW_WINDOW_LABELS"));
   assertWeFlowCanaryTalkerIsolation({ weflowInboxChat, weflowCanaryChat });
+  // A canary aimed at a denied target is a configuration error, not a probe: fail the boot
+  // instead of leaving a periodic job pointed at an account the operator removed.
+  assertCanaryTargetAllowed({ canaryChat: weflowCanaryChat, denylist: wechatDenyTargets });
+  // Which conversations the database reader watches. Denied ones are dropped here (the
+  // caller logs `wechatDenyDropped`), so no read - and therefore no reply - can originate
+  // from an account this bot may not operate.
+  const wechatDbInboxScope = filterDeniedTargets(
+    (readTextEnv("CYBERBOSS_WECHAT_DB_INBOX_CHATS")
+      || readTextEnv("CYBERBOSS_WEFLOW_INBOX_CHATS")
+      || readTextEnv("CYBERBOSS_WEFLOW_INBOX_CHAT"))
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean),
+    wechatDenyTargets,
+  );
+  // The CUA reader's allow-list is a list of display labels; filter it by the same rule so a
+  // re-enabled CUA inbox cannot re-open a conversation the denylist removed.
+  const wechatCuaPeersScope = filterDeniedTargets(
+    String(readTextEnv("CYBERBOSS_WECHAT_CUA_ALLOW_PEERS") || "")
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean),
+    wechatDenyTargets,
+  );
+  const wechatSelfChat = readTextEnv("CYBERBOSS_WECHAT_SELF_CHAT")
+    || readTextEnv("CYBERBOSS_WECHAT_DB_SELF_WXID")
+    || readTextEnv("CYBERBOSS_WECHAT_DB_WXID")
+    || readTextEnv("WXID");
+  const wechatSelfChatLabel = resolveSelfChatLabel(wechatSelfChat, readTextEnv("CYBERBOSS_WECHAT_SELF_CHAT_LABEL"));
 
   return {
     mode,
@@ -98,7 +144,15 @@ function readConfig() {
     // sit unread for three seconds before the acknowledgement was even attempted. A
     // poll costs one snapshot (~150ms over the MCP transport), so 1500ms is cheap.
     wechatCuaInboxPollMs: readIntEnv("CYBERBOSS_WECHAT_CUA_POLL_MS") || 1_500,
-    wechatCuaAllowPeers: readTextEnv("CYBERBOSS_WECHAT_CUA_ALLOW_PEERS"),
+    wechatCuaAllowPeers: wechatCuaPeersScope.kept.join(","),
+    // The deny list itself, plus what it shortened: app.js logs `dropped` at boot so a chat
+    // leaving scope by configuration is visible, not a mystery to rediscover from silence.
+    wechatDenyTargets,
+    wechatDenyDropped: {
+      weflowInboxChats: weflowInboxScope.dropped,
+      wechatDbInboxChats: wechatDbInboxScope.dropped,
+      wechatCuaAllowPeers: wechatCuaPeersScope.dropped,
+    },
     // The database reader: the same conversation, read from the SQLCipher files
     // instead of from pixels. Strictly more information (sender wxid, server id,
     // full body, a direction that is read rather than inferred) and no foreground
@@ -118,14 +172,13 @@ function readConfig() {
     // operator has already curated, rather than to "every conversation on the
     // account" - a bot holding a real WeChat account must not start answering
     // strangers because a variable was left unset.
-    wechatDbInboxChats: (readTextEnv("CYBERBOSS_WECHAT_DB_INBOX_CHATS")
-      || readTextEnv("CYBERBOSS_WEFLOW_INBOX_CHATS")
-      || readTextEnv("CYBERBOSS_WEFLOW_INBOX_CHAT"))
-      .split(",")
-      .map((item) => item.trim())
-      .filter(Boolean),
+    wechatDbInboxChats: wechatDbInboxScope.kept,
     wechatDbInboxPollMs: readIntEnv("CYBERBOSS_WECHAT_DB_POLL_MS") || 2_000,
     wechatDbInboxHistoryLimit: readIntEnv("CYBERBOSS_WECHAT_DB_HISTORY_LIMIT") || 50,
+    // How long one delivery may hold the poll before it is left running in the
+    // background (see WechatDbInboxSource.deliverToApp). 0 restores the old
+    // inline wait, which let one wedged turn stall every watched chat.
+    wechatDbInboxDeliveryTimeoutMs: readIntEnv("CYBERBOSS_WECHAT_DB_DELIVERY_TIMEOUT_MS") || 30_000,
     wechatDbInboxReplayOnStart: readBoolEnv("CYBERBOSS_WECHAT_DB_REPLAY_ON_START"),
     wechatDbInboxReplayLimit: readIntEnv("CYBERBOSS_WECHAT_DB_REPLAY_LIMIT") || 20,
     // Past this age an outgoing row the echo ledger does not claim is our own
@@ -133,6 +186,17 @@ function readConfig() {
     // ledger's own attribution window, so the two cannot drift.
     selfManualMaxAgeMs: readNonNegativeIntEnv("CYBERBOSS_SELF_MANUAL_MAX_AGE_MS")
       ?? DEFAULT_UNCERTAIN_MATCH_WINDOW_MS,
+    // The bot's own same-account conversation ("同号会话"): the chat whose talker IS the
+    // account itself. The operator watches it, self-tests are run in it, and the
+    // repair/watchdog notifications are already delivered there. It is also where a
+    // `[test]` turn's reply goes - see `wechatSelfChat` above.
+    wechatSelfChat,
+    wechatSelfChatLabel,
+    // How this client SENDS: "enter" (WeChat's default) or "ctrl+enter" (the operator
+    // switched it on 2026-10-14 so that a bare Enter inserts a newline). Read by the CUA
+    // writer's ladder, which must deliver the configured chord - a bare Return on a
+    // Ctrl+Enter client only adds a break and leaves the reply in the composer.
+    cuaSendChord: readTextEnv("CYBERBOSS_CUA_SEND_CHORD") || "ctrl+enter",
     wechatDbInboxCursorFile: path.join(stateDir, "wechat-db-inbox-cursor.json"),
     wechatDbReaderScript: path.resolve(__dirname, "..", "..", "scripts", "wechat-db-inbox-read.py"),
     // WeChat downloads a picture's original only when the conversation is shown,
@@ -284,6 +348,9 @@ function readConfig() {
     dshMaxTokens: readIntEnv("CYBERBOSS_DSH_MAX_TOKENS"),
     dshInitializeTimeoutMs: readIntEnv("CYBERBOSS_DSH_INITIALIZE_TIMEOUT_MS") || 120_000,
     dshRequestTimeoutMs: readIntEnv("CYBERBOSS_DSH_REQUEST_TIMEOUT_MS") || 60_000,
+    // A `session/prompt` response arrives when the whole TURN ends, so this is the budget for
+    // one inbound message to be answered - not for one RPC. Unset means the adapter default.
+    dshPromptTimeoutMs: readIntEnv("CYBERBOSS_DSH_PROMPT_TIMEOUT_MS") || 0,
     // Three-state approval policy for the DSH runtime:
     //   session -> a constrained collaborative session decides each escalation
     //   never   -> every escalation is rejected without asking anyone
@@ -387,8 +454,32 @@ function parseWindowLabels(value) {
   return labels;
 }
 
-function parseKnownPlaceCenter(tag, value) {
-  const parts = value.split(",").map((part) => part.trim()).filter(Boolean);
+/**
+ * What the CUA writer calls the bot's own same-account conversation.
+ *
+ * The reader knows that chat by the account's own wxid; a UIA writer can only open a
+ * conversation by the label the client displays for it, and the one authoritative map of
+ * wxid -> label on this deployment is `CYBERBOSS_CUA_CHAT_BY_TALKER`. An explicit
+ * `CYBERBOSS_WECHAT_SELF_CHAT_LABEL` wins; otherwise the map is read for the self wxid, and
+ * an unresolved label is left empty so the caller can fall back to the wxid (the bridge
+ * resolves wxids and contact.db labels itself).
+ */
+function resolveSelfChatLabel(wxid, explicit) {
+  const value = String(explicit || "").trim();
+  if (value) return value;
+  const wanted = String(wxid || "").trim();
+  if (!wanted) return "";
+  for (const part of String(process.env.CYBERBOSS_CUA_CHAT_BY_TALKER || "").split(",")) {
+    const separator = part.indexOf("=");
+    if (separator <= 0) continue;
+    if (part.slice(0, separator).trim() === wanted) {
+      return part.slice(separator + 1).trim();
+    }
+  }
+  return "";
+}
+
+function parseKnownPlaceCenter(tag, value) {  const parts = value.split(",").map((part) => part.trim()).filter(Boolean);
   if (parts.length !== 2) {
     return null;
   }

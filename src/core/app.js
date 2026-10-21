@@ -44,6 +44,7 @@ const {
   shouldBatchImageOnlyInbound,
   takeImageOnlyBatchMessages,
 } = require("./inbound-turn");
+const { deriveTurnIntent } = require("./turn-intent");
 const { resolveVisionContext } = require("../services/vision-context");
 const {
   VoiceTranscriptionService,
@@ -97,6 +98,12 @@ const MAX_PENDING_INBOUND_BATCH_TEXT_CHARS = 24_000;
 const MAX_PENDING_INBOUND_BATCH_ATTACHMENTS = 10;
 const PENDING_INBOUND_COMMIT_RETRY_BASE_MS = 15_000;
 const PENDING_INBOUND_COMMIT_RETRY_MAX_MS = 5 * 60_000;
+/**
+ * A wedged runtime refuses every prompt with the same error, so surfacing it once
+ * per window is enough; a new incident restarts the clock. See
+ * shouldNotifyRuntimeFailure.
+ */
+const RUNTIME_FAILURE_NOTICE_COOLDOWN_MS = 10 * 60_000;
 const WEFLOW_STARTUP_REVOKE_RECONCILE_TIMEOUT_MS = 2_000;
 // Orphaned atomic-write temporaries older than this are collected at startup
 // and then periodically, because this process runs for days at a time.
@@ -254,6 +261,13 @@ class CyberbossApp {
       onReplyExplicitSilent: (payload) => this.replyObligationStore.markExplicitSilent(
         payload.replyObligationId
       ),
+      // The turn promised work and then produced no content. Recorded as its own outcome so
+      // it counts toward attentionRequired (and therefore shows up in the watchdog snapshot)
+      // instead of disappearing as a plain "suppressed".
+      onReplyPromisedSilent: (payload) => this.replyObligationStore.markPromisedSilent(
+        payload.replyObligationId,
+        { closingDelivered: payload.closingDelivered !== false }
+      ),
       onModelCanaryEvent: (payload) => this.weflowModelCanary.handleDeliveryEvent(payload),
     });
     this.pendingOperationByRunKey = new Map();
@@ -346,6 +360,21 @@ class CyberbossApp {
     console.log(`[cyberboss] syncBuffer=${syncBuffer ? "ready" : "empty"}`);
     console.log(`[cyberboss] runtimeEndpoint=${runtimeState.endpoint || runtimeState.command || "(spawn)"}`);
     console.log(`[cyberboss] runtimeModels=${runtimeState.models?.length || 0}`);
+    // Which write path this process may use, and which objects the denylist removed from the
+    // configured scopes. Both belong in the boot log: the 2026-10-16 incident was "a fallback
+    // quietly drove the CUA writer", and a chat dropping out of scope must not be silent
+    // either (see core/target-denylist.js).
+    console.log(`[cyberboss] wechatCua=${this.config.wechatCuaEnabled ? "enabled" : "disabled"}`);
+    {
+      const dropped = Object.entries(this.config.wechatDenyDropped || {})
+        .flatMap(([scope, items]) => (Array.isArray(items) ? items.map((item) => `${scope}:${item.target}`) : []));
+      if (dropped.length) {
+        console.log(
+          `[cyberboss] denied targets removed from scope `
+          + `denylist=${JSON.stringify(this.config.wechatDenyTargets || [])} dropped=${JSON.stringify(dropped)}`
+        );
+      }
+    }
     if (this.config.startWithLocationServer) {
       await this.ensureLocationServerStarted();
     }
@@ -591,6 +620,7 @@ class CyberbossApp {
       ledger: sharedLedger,
       pollIntervalMs: this.config.wechatDbInboxPollMs,
       historyLimit: this.config.wechatDbInboxHistoryLimit,
+      deliveryAcceptTimeoutMs: this.config.wechatDbInboxDeliveryTimeoutMs,
       replayOnStart: this.config.wechatDbInboxReplayOnStart,
       replayLimit: this.config.wechatDbInboxReplayLimit,
       // WeChat downloads a picture's original only when its conversation is
@@ -917,7 +947,12 @@ class CyberbossApp {
    * the one-off `Add-Type` compile is not paid inside the first foreground action.
    */
   warmUpCuaForegroundGuard() {
-    if (!this.config.wechatCuaEnabled && !this.config.wechatCuaInboxEnabled && !this.config.wechatDbInboxEnabled) {
+    // Only a CUA-driven delivery takes the foreground, so only a process that may use CUA needs
+    // the guard. The database reader looks like a third reason but is not: its two click paths
+    // (image upgrade, expand-fetch) are themselves gated on `wechatCuaEnabled` - with the CUA
+    // switch off nothing clicks, and warming the guard up would just add a misleading
+    // "cua foreground guard warming up" line to a process that has Cua disabled.
+    if (!this.config.wechatCuaEnabled && !this.config.wechatCuaInboxEnabled) {
       return;
     }
     try {
@@ -1444,7 +1479,23 @@ class CyberbossApp {
     if (this.config.wechatCuaEnabled) {
       return "azzy";
     }
+    if (this.usesBridgeSendBackend()) {
+      // The injected bridge is the writer. There is no WeFlow "send source" to ask for, and
+      // asking anyway repeats the 2026-10-01 failure with today's cast: the WeFlow stack is
+      // retired (its data component answers -101), so the fetch throws and `handleWeFlowInboxMessage`
+      // returns false on every poll - the reader looks alive and delivers nothing (measured
+      // 2026-10-17: `waiting for a single reply route: fetch failed` in a loop, Azzy's two
+      // messages never answered). The bridge addresses a chat by wxid, so there is nothing to
+      // choose: the local provider below stays a desktop one and the adapter's backend switch
+      // maps it onto the bridge.
+      return "bridge";
+    }
     return resolveWeFlowSendSource(this.config);
+  }
+
+  /** Is the injected bridge the writer for this process? (Same rule the adapter applies.) */
+  usesBridgeSendBackend() {
+    return String(process.env.CYBERBOSS_WECHAT_SEND_BACKEND || "").trim().toLowerCase() === "bridge";
   }
 
   resolveLocalWechatReplyTarget(replyUserId = "") {
@@ -1544,6 +1595,14 @@ class CyberbossApp {
     const chatIdentity = normalizeCommandArgument(snapshot.chatTalker)
       || normalizeCommandArgument(message?.talker)
       || chatUsername;
+    // A `[test]` drill is answered in the bot's own same-account conversation, not in the
+    // chat the marker arrived in: the marker already moves the turn's *context* into the
+    // reserved `test-session`, and the delivery has to move with it, otherwise a drill
+    // prints a fabricated exchange in front of the peer (the operator's rule since
+    // 2026-09-18: "if you need an end-to-end test, run it against your own 同号 and
+    // verify there"). See `resolveTestDrillRoute` for the configured chat.
+    const drillRoute = isTestSessionRequest(message?.text) ? resolveTestDrillRoute(this.config) : null;
+    const routeChat = drillRoute ? drillRoute.chat : chatUsername;
     let effectiveMessage = message;
     let classification;
     try {
@@ -1619,7 +1678,7 @@ class CyberbossApp {
     // (measured 2026-10-01, the first live inbound on this path). On a UIA-read
     // path the display name is both the identity and the reply address, which is
     // what the CUA writer resolves through CYBERBOSS_CUA_CHAT_BY_TALKER.
-    const cuaChatUsername = normalizeCommandArgument(snapshot.chatUsername);
+    const cuaChatUsername = normalizeCommandArgument(routeChat);
     const cuaTarget = this.config.wechatCuaEnabled && cuaChatUsername
       ? { userId: cuaChatUsername, contextToken: "", provider: "wechat-cua" }
       : null;
@@ -1697,15 +1756,28 @@ class CyberbossApp {
     // drives the desktop client on this session instead of a bridge living in an
     // isolated one. Opt-in, because it costs a foreground click whenever the
     // conversation is not already open.
-    const localProvider = sendSource === "azzy"
-      ? (this.config.wechatCuaEnabled ? "wechat-cua" : "weflow-uia")
-      : "weixin";
+    const localProvider = sendSource === "bridge"
+      // The injected bridge writes; "weflow-uia" here is the *desktop* category value (the
+      // adapter's backend switch turns it into `wechat-bridge`), not the retired UIA bridge.
+      ? "weflow-uia"
+      : sendSource === "azzy"
+        ? (this.config.wechatCuaEnabled ? "wechat-cua" : "weflow-uia")
+        : "weixin";
     const identity = resolveLocalInboxIdentity({
       provider: localProvider,
-      chatUsername,
+      chatUsername: routeChat,
       replyUserId: target.userId,
       messageId: enrichedMessage.id,
     });
+    const turnText = buildWeFlowInboxTurnText(enrichedMessage, snapshot, this.config);
+    if (drillRoute && normalizeCommandArgument(drillRoute.chat) !== chatUsername) {
+      // Say it in the turn text as well: the model sees which chat the message came from,
+      // and without this line it would address the peer it will never reach.
+      console.log(
+        `[cyberboss] [test] drill delivered to the same-account chat=${drillRoute.chat} `
+        + `instead of chat=${chatUsername || "(unknown)"} message=${identity.messageId}`
+      );
+    }
     const normalized = {
       provider: identity.provider,
       accountId: this.activeAccountId,
@@ -1716,7 +1788,13 @@ class CyberbossApp {
       sourceMessageIds: normalizeSourceMessageIds(enrichedMessage.sourceMessageIds),
       contextToken: target.contextToken,
       sessionScope: isTestSessionRequest(enrichedMessage.text) ? TEST_SESSION_KEY : "",
-      text: buildWeFlowInboxTurnText(enrichedMessage, snapshot, this.config),
+      text: turnText + (drillRoute && normalizeCommandArgument(drillRoute.chat) !== chatUsername
+        // How a drill is told apart from a real turn, in the text the model reads: it came
+        // in from one chat and is answered in another, and the model must not promise to
+        // "reply here".
+        ? `\n（[test] 演练：本次回执与回复发送到机器人自己的同号会话「${drillRoute.chat}」，`
+          + `不会回到「${chatUsername || "原会话"}」。）`
+        : ""),
       quotedContexts: Array.isArray(enrichedMessage.quotedContexts) ? enrichedMessage.quotedContexts : [],
       attachments: [],
       persistedAttachments: persisted.saved,
@@ -2714,6 +2792,37 @@ class CyberbossApp {
     return { reconciled, expired };
   }
 
+  /**
+   * Say "request failed" at most once per window per cool-down.
+   *
+   * Measured 2026-10-20: a wedged DSH session refused every prompt with
+   * `Invalid params: a prompt is already in flight for this session`; each new
+   * WeChat message produced its own handoff failure and its own ❌, so the chat
+   * filled with the same error line. The failure itself is worth surfacing once -
+   * the repetition is not. In-memory on purpose: a restart is a fresh incident.
+   */
+  shouldNotifyRuntimeFailure(bindingKey, workspaceRoot) {
+    const key = `${normalizeText(bindingKey)}\u0000${normalizeText(workspaceRoot)}`;
+    const nowMs = Date.now();
+    const cooldownMs = RUNTIME_FAILURE_NOTICE_COOLDOWN_MS;
+    const notices = this.runtimeFailureNoticeAtMs
+      || (this.runtimeFailureNoticeAtMs = new Map());
+    for (const [candidateKey, seenAtMs] of notices) {
+      if (nowMs - seenAtMs >= cooldownMs) {
+        notices.delete(candidateKey);
+      }
+    }
+    const lastMs = notices.get(key) || 0;
+    if (lastMs && nowMs - lastMs < cooldownMs) {
+      return false;
+    }
+    if (notices.size >= 200) {
+      notices.clear();
+    }
+    notices.set(key, nowMs);
+    return true;
+  }
+
   async dispatchPreparedTurn({
     bindingKey,
     workspaceRoot,
@@ -2803,6 +2912,11 @@ class CyberbossApp {
 
     try {
       const model = this.runtimeAdapter.getSessionStore().getRuntimeParamsForWorkspace(bindingKey, workspaceRoot).model;
+      // Bind the complete, merged inbound before the runtime starts: the turn
+      // event can arrive inside sendTurn, and the opening sentence needs this
+      // target's intent at that moment.
+      const turnReplyTarget = buildReplyTargetFromPrepared(prepared);
+      this.streamDelivery.setReplyTarget(bindingKey, turnReplyTarget);
       const runtimeTurn = await this.buildRuntimeTurn({ prepared, model });
       const sendTurn = typeof this.runtimeAdapter.sendTurn === "function"
         ? this.runtimeAdapter.sendTurn.bind(this.runtimeAdapter)
@@ -2836,7 +2950,7 @@ class CyberbossApp {
         senderId: prepared.senderId,
       });
       this.turnGateStore.attachThread(pendingScopeKey, turn.threadId);
-      const replyTarget = buildReplyTargetFromPrepared(prepared);
+      const replyTarget = turnReplyTarget;
       if (prepared.deliveryPolicy === MODEL_CANARY_DELIVERY_POLICY) {
         const handoffReceipt = await this.weflowModelCanary.handleDeliveryEvent({
           type: "runtime_handoff_accepted",
@@ -2889,6 +3003,10 @@ class CyberbossApp {
       }
       if (suppressFailureReply) {
         console.error(`[cyberboss] repeated runtime handoff failure reply suppressed: ${messageText}`);
+        return false;
+      }
+      if (!this.shouldNotifyRuntimeFailure(bindingKey, workspaceRoot)) {
+        console.error(`[cyberboss] runtime handoff failure notice throttled: ${messageText}`);
         return false;
       }
       await this.channelAdapter.sendText(applyWeFlowInboundReplyRoute({
@@ -5038,6 +5156,13 @@ function buildReplyTargetFromPrepared(prepared = {}) {
   };
   const deliveryPolicy = normalizeText(prepared.deliveryPolicy);
   if (deliveryPolicy) target.deliveryPolicy = deliveryPolicy;
+  // The first process bubble is derived from what the user asked for, not from
+  // whichever tool happens to run first. Delivery only needs the sentence; the
+  // intent itself stays in the reply target so later fallbacks can reuse it.
+  if (!modelCanary && normalizeText(prepared.provider) !== "system") {
+    const turnIntent = deriveTurnIntent(prepared);
+    if (turnIntent) target.turnIntent = turnIntent;
+  }
   // Per-chat reply routing: an inbound turn answers the chat it came from, so the
   // UIA route carries that chat's own wxid as both contact and talker. The bridge
   // resolves the displayed name from the talker on every dispatch.
@@ -5087,6 +5212,28 @@ function isInboundTimestampRequest(text) {
 
 function isTestSessionRequest(text) {
   return /\[test\]/iu.test(normalizeText(text));
+}
+
+/**
+ * Where a `[test]` turn is delivered: the bot's own same-account conversation ("同号会话").
+ *
+ * The marker keeps a drill out of a real conversation's *context* (`test-session`); this keeps
+ * it out of a real conversation's *chat*. Both halves are the same rule the operator stated on
+ * 2026-09-18 - testing a window would otherwise write fabricated messages into it - and the
+ * same-account chat is exactly where the repair/watchdog notifications are already delivered
+ * and where the operator watches.
+ *
+ * Empty config -> `null`, and the turn is delivered where it came from (the behaviour before
+ * this route existed), so a deployment without a self chat is unaffected.
+ */
+function resolveTestDrillRoute(config = {}) {
+  const wxid = normalizeText(config.wechatSelfChat);
+  const label = normalizeText(config.wechatSelfChatLabel);
+  const chat = label || wxid;
+  if (!chat) {
+    return null;
+  }
+  return { wxid, label, chat };
 }
 
 /**

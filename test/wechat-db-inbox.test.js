@@ -970,3 +970,223 @@ test("replayOnStart delivers the most recent incoming rows exactly once", async 
   assert.equal(result.status, "ok");
   assert.deepEqual(delivered, ["r1", "r2"], "replay is bounded to incoming rows, newest last");
 });
+
+test("consecutive outgoing pictures each spend their own media token", async () => {
+  const { SentLedger } = require("../src/integrations/wechat-cua/loop");
+  const now = Math.floor(Date.now() / 1000);
+  const ledger = new SentLedger();
+  ledger.expectMedia("柳毓琳", { kind: "image", sentAtMs: now * 1000 });
+  ledger.expectMedia("柳毓琳", { kind: "image", sentAtMs: now * 1000 });
+  const worker = fakeWorker([
+    { chats: [snapshot([])], failures: [] },
+    {
+      chats: [snapshot([
+        message({ id: "p1", localId: 10, kind: "image", text: "", title: "", direction: "outgoing", timestamp: now }),
+        message({ id: "p2", localId: 11, kind: "image", text: "", title: "", direction: "outgoing", timestamp: now }),
+      ])],
+      failures: [],
+    },
+    // Same window, no new row: re-evaluating it must not spend anything.
+    {
+      chats: [snapshot([
+        message({ id: "p1", localId: 10, kind: "image", text: "", title: "", direction: "outgoing", timestamp: now }),
+        message({ id: "p2", localId: 11, kind: "image", text: "", title: "", direction: "outgoing", timestamp: now }),
+      ])],
+      failures: [],
+    },
+    {
+      chats: [snapshot([
+        message({ id: "p1", localId: 10, kind: "image", text: "", title: "", direction: "outgoing", timestamp: now }),
+        message({ id: "p2", localId: 11, kind: "image", text: "", title: "", direction: "outgoing", timestamp: now }),
+        message({ id: "p3", localId: 12, kind: "image", text: "", title: "", direction: "outgoing", timestamp: now }),
+      ])],
+      failures: [],
+    },
+  ]);
+  const delivered = [];
+  const source = new WechatDbInboxSource({
+    config: { wechatDbInboxCursorFile: tempCursor() },
+    worker,
+    chats: ["wxid_ubo0cy5xh4px22"],
+    ledger,
+    onMessage: async (msg) => { delivered.push(msg.id); return true; },
+    logger: quietLogger(),
+  });
+  await source.pollOnce();
+  const first = await source.pollOnce();
+  assert.equal(first.processed, 0, "both pictures are our own echo");
+  assert.equal(source.stats.suppressed, 2);
+  assert.deepEqual(delivered, []);
+
+  // A poll that only re-reads the same window must not burn a third token.
+  await source.pollOnce();
+  assert.equal(source.stats.suppressed, 2);
+
+  // The third picture has no token left, so it is real operator input.
+  const third = await source.pollOnce();
+  assert.equal(third.processed, 1);
+  assert.deepEqual(delivered, ["p3"]);
+});
+
+test("one token covers exactly one picture, and incoming pictures never spend any", async () => {
+  const { SentLedger } = require("../src/integrations/wechat-cua/loop");
+  const now = Math.floor(Date.now() / 1000);
+  const ledger = new SentLedger();
+  ledger.expectMedia("柳毓琳", { kind: "image", sentAtMs: now * 1000 });
+  const worker = fakeWorker([
+    { chats: [snapshot([])], failures: [] },
+    {
+      chats: [snapshot([
+        // Peers' pictures: incoming, delivered, and they must not touch the token.
+        message({ id: "in1", localId: 20, kind: "image", text: "", title: "", direction: "incoming", timestamp: now }),
+        message({ id: "in2", localId: 21, kind: "image", text: "", title: "", direction: "incoming", timestamp: now }),
+      ])],
+      failures: [],
+    },
+    {
+      chats: [snapshot([
+        message({ id: "in1", localId: 20, kind: "image", text: "", title: "", direction: "incoming", timestamp: now }),
+        message({ id: "in2", localId: 21, kind: "image", text: "", title: "", direction: "incoming", timestamp: now }),
+        message({ id: "out1", localId: 22, kind: "image", text: "", title: "", direction: "outgoing", timestamp: now }),
+        message({ id: "out2", localId: 23, kind: "image", text: "", title: "", direction: "outgoing", timestamp: now }),
+      ])],
+      failures: [],
+    },
+  ]);
+  const delivered = [];
+  const source = new WechatDbInboxSource({
+    config: { wechatDbInboxCursorFile: tempCursor() },
+    worker,
+    chats: ["wxid_ubo0cy5xh4px22"],
+    ledger,
+    onMessage: async (msg) => { delivered.push(msg.id); return true; },
+    logger: quietLogger(),
+  });
+  await source.pollOnce();
+  const incoming = await source.pollOnce();
+  assert.equal(incoming.processed, 2, "the peer's pictures are always delivered");
+  const mixed = await source.pollOnce();
+  assert.equal(mixed.processed, 1, "the first outgoing picture spends the only token");
+  assert.deepEqual(delivered, ["in1", "in2", "out2"]);
+});
+
+test("a picture written long before we sent it is operator input, not our echo", async () => {
+  const { SentLedger } = require("../src/integrations/wechat-cua/loop");
+  const now = Math.floor(Date.now() / 1000);
+  const ledger = new SentLedger();
+  ledger.expectMedia("柳毓琳", { kind: "image", sentAtMs: Date.now() });
+  const worker = fakeWorker([
+    { chats: [snapshot([])], failures: [] },
+    {
+      chats: [snapshot([
+        message({ id: "old", localId: 40, kind: "image", text: "", title: "", direction: "outgoing", timestamp: now - 120 }),
+      ])],
+      failures: [],
+    },
+  ]);
+  const delivered = [];
+  const source = new WechatDbInboxSource({
+    config: { wechatDbInboxCursorFile: tempCursor() },
+    worker,
+    chats: ["wxid_ubo0cy5xh4px22"],
+    ledger,
+    onMessage: async (msg) => { delivered.push(msg.id); return true; },
+    logger: quietLogger(),
+  });
+  await source.pollOnce();
+  const result = await source.pollOnce();
+  assert.equal(result.processed, 1, "a row older than our send cannot be our echo");
+  assert.deepEqual(delivered, ["old"]);
+  assert.equal(source.stats.suppressed, 0);
+});
+
+test("a same-second picture of a different size is not ours; the matching one is", async () => {
+  const { SentLedger } = require("../src/integrations/wechat-cua/loop");
+  const now = Math.floor(Date.now() / 1000);
+  const ledger = new SentLedger();
+  ledger.expectMedia("柳毓琳", { kind: "image", sentAtMs: Date.now(), sizeHint: "64x64" });
+  const small = message({
+    id: "small", localId: 51, kind: "image", text: "", title: "", direction: "outgoing",
+    timestamp: now, imageSize: "32x32", imageQuality: "original",
+  });
+  const ours = message({
+    id: "ours", localId: 52, kind: "image", text: "", title: "", direction: "outgoing",
+    timestamp: now, imageSize: "64x64", imageQuality: "original",
+  });
+  const worker = fakeWorker([
+    { chats: [snapshot([])], failures: [] },
+    { chats: [snapshot([small, ours])], failures: [] },
+  ]);
+  const delivered = [];
+  const source = new WechatDbInboxSource({
+    config: { wechatDbInboxCursorFile: tempCursor() },
+    worker,
+    chats: ["wxid_ubo0cy5xh4px22"],
+    ledger,
+    onMessage: async (msg) => { delivered.push(msg.id); return true; },
+    logger: quietLogger(),
+  });
+  await source.pollOnce();
+  const result = await source.pollOnce();
+  assert.equal(result.processed, 1);
+  assert.deepEqual(delivered, ["small"], "only the picture whose size matches the send is ours");
+  assert.equal(source.stats.suppressed, 1);
+  assert.equal(ledger.matchesLocalId("柳毓琳", "52"), true, "the attributed row keeps its id");
+  assert.equal(ledger.matchesLocalId("柳毓琳", "51"), false);
+});
+
+test("a slow delivery does not hold the poll: the turn keeps running in the background", async () => {
+  const worker = fakeWorker([
+    { chats: [snapshot([message({ id: "a" })])], failures: [] },
+    { chats: [snapshot([message({ id: "a" }), message({ id: "b", text: "slow one" })])], failures: [] },
+  ]);
+  const delivered = [];
+  let hang;
+  const source = new WechatDbInboxSource({
+    config: { wechatDbInboxCursorFile: tempCursor() },
+    worker,
+    chats: ["wxid_ubo0cy5xh4px22"],
+    onMessage: (msg) => {
+      delivered.push(msg.id);
+      if (msg.id !== "b") {
+        return Promise.resolve(true);
+      }
+      // The app awaits the runtime turn here; on 2026-10-20 that turned one
+      // poll into 62 minutes and every watched chat went unread.
+      return new Promise((resolve) => { hang = resolve; });
+    },
+    deliveryAcceptTimeoutMs: 25,
+    logger: quietLogger(),
+  });
+
+  await source.pollOnce();
+  const startedAt = Date.now();
+  const result = await source.pollOnce();
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(result.processed, 1, "the timed-out delivery still counts as accepted");
+  assert.deepEqual(delivered, ["b"]);
+  assert.ok(elapsedMs < 1_000, `the poll must not wait for the turn (took ${elapsedMs}ms)`);
+  assert.equal(source.stats.slowDeliveries, 1);
+  assert.equal(source.state.seenIds.includes("b"), true, "the row is marked seen so it is not delivered twice");
+  hang(true);
+});
+
+test("a delivery that refuses inside the budget still defers the message", async () => {
+  const worker = fakeWorker([
+    { chats: [snapshot([message({ id: "a" })])], failures: [] },
+    { chats: [snapshot([message({ id: "a" }), message({ id: "b", text: "again" })])], failures: [] },
+  ]);
+  const source = new WechatDbInboxSource({
+    config: { wechatDbInboxCursorFile: tempCursor() },
+    worker,
+    chats: ["wxid_ubo0cy5xh4px22"],
+    onMessage: async () => false,
+    deliveryAcceptTimeoutMs: 5_000,
+    logger: quietLogger(),
+  });
+  await source.pollOnce();
+  const result = await source.pollOnce();
+  assert.equal(result.status, "deferred");
+  assert.equal(source.stats.deferred, 1);
+});

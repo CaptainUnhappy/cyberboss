@@ -31,7 +31,14 @@ const {
   selectPermissionOption,
 } = require("./events");
 const { SessionStore } = require("../codex/session-store");
-const { buildOpeningTurnText, buildInstructionRefreshText } = require("../shared-instructions");
+const { buildOpeningTurnText, buildInstructionRefreshText, instructionVersionKey } = require("../shared-instructions");
+
+/**
+ * Re-inject a thread's instructions at most once per this many turns even when the file has not
+ * changed: a long thread drifts once the opening block falls out of the model's context, and the
+ * cost of the reminder is one prompt prefix.
+ */
+const INSTRUCTION_REINJECT_EVERY_TURNS = 20;
 const { resolveDshBin, isSupportedImageMime, imageMimeForPath, resolveAcpModelPatchPath } = require("../dsh");
 const {
   MODEL_CANARY_EXECUTION_POLICY,
@@ -41,6 +48,102 @@ const RUNTIME_ID = "dsh-acp";
 const TURN_START_TIMEOUT_MS = 120_000;
 /** How long an approval request may wait for a human before it fails closed. */
 const APPROVAL_TIMEOUT_MS = 10 * 60_000;
+/**
+ * ACP refuses a second `session/prompt` while one is in flight for the same
+ * session. `withSessionLock` serialises this process, so a refusal here means the
+ * busy turn belongs to somebody else: most often an orphan left by the previous
+ * bridge process dying mid-turn, which nothing will ever finish.
+ *
+ * Measured 2026-10-20: the resumed session stayed busy, every WeChat message was
+ * answered with `❌ Request failed Invalid params: a prompt is already in flight
+ * for this session`, the pending-inbound queue retried on a backoff and the chat
+ * was effectively mute for as long as the orphan lived. The turn must instead wait
+ * the refusal out, and once the wait proves nobody is home, cancel the orphan and
+ * take the session back.
+ */
+const PROMPT_BUSY_RETRY_BASE_MS = 2_000;
+const PROMPT_BUSY_RETRY_MAX_MS = 30_000;
+/** Total time one turn may spend waiting for a foreign in-flight turn. */
+const PROMPT_BUSY_WAIT_MS = 10 * 60_000;
+/** How long the session may stay busy before the turn is treated as an orphan. */
+const PROMPT_BUSY_CANCEL_AFTER_MS = 60_000;
+
+function isPromptInFlightError(error) {
+  return /a prompt is already in flight/i.test(String(error?.message || ""));
+}
+
+function positiveNumber(value, fallback) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    if (typeof timer.unref === "function") {
+      timer.unref();
+    }
+  });
+}
+
+/**
+ * Submit one prompt, waiting out an in-flight turn owned by another client.
+ *
+ * A cancel is sent exactly once and only after the busy state has outlived any
+ * plausible running turn: this process holds the session's prompt lock, so a
+ * healthy sequential design can never observe its own turn as in flight here.
+ */
+async function promptWaitingForBusySession(record, sessionId, blocks) {
+  const budget = record.promptBusyWait || {};
+  const waitMs = positiveNumber(budget.waitMs, PROMPT_BUSY_WAIT_MS);
+  const cancelAfterMs = positiveNumber(budget.cancelAfterMs, PROMPT_BUSY_CANCEL_AFTER_MS);
+  const baseMs = positiveNumber(budget.baseMs, PROMPT_BUSY_RETRY_BASE_MS);
+  const maxMs = positiveNumber(budget.maxMs, PROMPT_BUSY_RETRY_MAX_MS);
+  const startedAtMs = Date.now();
+  let attempt = 0;
+  let cancelSent = false;
+  for (;;) {
+    try {
+      return await record.client.prompt(sessionId, blocks);
+    } catch (error) {
+      if (!isPromptInFlightError(error)) {
+        throw error;
+      }
+      attempt += 1;
+      const nowMs = Date.now();
+      const waitedMs = nowMs - startedAtMs;
+      if (waitedMs >= waitMs) {
+        console.error(
+          `[cyberboss] dsh-acp session still busy after ${waitedMs}ms; giving up session=${sessionId}`
+        );
+        throw error;
+      }
+      if (!cancelSent
+        && waitedMs >= cancelAfterMs
+        && typeof record.client.notify === "function") {
+        cancelSent = true;
+        try {
+          record.client.notify("session/cancel", { sessionId });
+          console.warn(
+            `[cyberboss] dsh-acp cancelled an orphan in-flight turn session=${sessionId} `
+            + `afterMs=${waitedMs}`
+          );
+        } catch (cancelError) {
+          console.error(
+            `[cyberboss] dsh-acp orphan cancel failed session=${sessionId}: `
+            + `${cancelError instanceof Error ? cancelError.message : String(cancelError)}`
+          );
+        }
+      }
+      if (attempt === 1) {
+        console.warn(
+          `[cyberboss] dsh-acp session busy; waiting for the in-flight turn session=${sessionId}`
+        );
+      }
+      await sleep(Math.min(maxMs, baseMs * (2 ** Math.min(5, attempt - 1))));
+    }
+  }
+}
 
 function normalizeText(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -205,6 +308,7 @@ function createDshAcpRuntimeAdapter(config = {}, deps = {}) {
       env: { DSH_PERMISSION_MODE: resolveAcpPermissionMode(config) },
       initializeTimeoutMs: config.dshInitializeTimeoutMs,
       requestTimeoutMs: config.dshRequestTimeoutMs,
+      promptTimeoutMs: config.dshPromptTimeoutMs || undefined,
       logger: console,
     });
     const record = {
@@ -219,6 +323,19 @@ function createDshAcpRuntimeAdapter(config = {}, deps = {}) {
       pendingToolCalls: new Map(),
       /** sessionId -> tail of that session's prompt chain (ACP allows one at a time). */
       promptChainBySession: new Map(),
+      /**
+       * sessionId -> {version, turnsSinceInjection}. The instruction block only travels in a
+       * thread's opening turn, so a long-lived thread would otherwise keep the rules it was
+       * born with (see instructionVersionKey in shared-instructions.js).
+       */
+      instructionMemo: new Map(),
+      /** Budgets for waiting out a foreign in-flight turn (see promptWaitingForBusySession). */
+      promptBusyWait: {
+        baseMs: positiveNumber(config.dshPromptBusyRetryBaseMs, PROMPT_BUSY_RETRY_BASE_MS),
+        maxMs: positiveNumber(config.dshPromptBusyRetryMaxMs, PROMPT_BUSY_RETRY_MAX_MS),
+        waitMs: positiveNumber(config.dshPromptBusyWaitMs, PROMPT_BUSY_WAIT_MS),
+        cancelAfterMs: positiveNumber(config.dshPromptBusyCancelAfterMs, PROMPT_BUSY_CANCEL_AFTER_MS),
+      },
     };
 
     client.onNotification((method, params) => {
@@ -479,6 +596,17 @@ function createDshAcpRuntimeAdapter(config = {}, deps = {}) {
         pendingToolCalls: record.pendingToolCalls,
       });
 
+      // Instructions travel in the opening turn only, so this thread may be running on rules
+      // that were edited after it was born. Re-inject when the file's identity moves, and once
+      // every INSTRUCTION_REINJECT_EVERY_TURNS turns so a long thread cannot drift back to its
+      // generic priors (2026-10-19: "standalone link, no task -> silent" for a window the file
+      // had explicitly excluded five days earlier).
+      const instructionVersion = instructionVersionKey(config);
+      const instructionMemo = record.instructionMemo.get(sessionId) || { version: "", turns: 0 };
+      const reinjectInstructions = !opening
+        && instructionVersion !== ""
+        && (instructionMemo.version !== instructionVersion
+          || instructionMemo.turns >= INSTRUCTION_REINJECT_EVERY_TURNS);
       const body = opening
         // A brand-new session has no history, so the persona travels in the
         // opening message - with the window's own name first, which is also what
@@ -486,7 +614,18 @@ function createDshAcpRuntimeAdapter(config = {}, deps = {}) {
         ? (sessionName
           ? `${sessionName}\n\n${buildOpeningTurnText(config, text)}`
           : buildOpeningTurnText(config, text))
-        : text;
+        : (reinjectInstructions ? buildOpeningTurnText(config, text) : text);
+      record.instructionMemo.set(sessionId, {
+        version: instructionVersion,
+        turns: opening || reinjectInstructions ? 0 : instructionMemo.turns + 1,
+      });
+      if (reinjectInstructions) {
+        console.log(
+          `[cyberboss] dsh-acp re-injecting instructions session=${sessionId} `
+          + `version=${instructionVersion} reason=`
+          + (instructionMemo.version !== instructionVersion ? "file_changed" : "turn_cadence")
+        );
+      }
       const blocks = buildAcpContentBlocks({ text: body, attachments });
       if (blocks.length === 0) {
         throw new Error("dsh-acp turn requires text or an attachment");
@@ -498,7 +637,7 @@ function createDshAcpRuntimeAdapter(config = {}, deps = {}) {
         await withSessionLock(record, sessionId, async () => {
           record.activeTurnBySession.set(sessionId, { turnId, mapper });
           emit({ type: "runtime.turn.started", payload: { threadId: sessionId, turnId } });
-          await record.client.prompt(sessionId, blocks);
+          await promptWaitingForBusySession(record, sessionId, blocks);
         });
       } catch (error) {
         record.activeTurnBySession.delete(sessionId);
