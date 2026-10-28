@@ -67,6 +67,8 @@ schtasks /run /tn "cyberboss-start-once"      # → Bridge PID 30700，10:46:23 
 schtasks /delete /tn "cyberboss-start-once" /f
 ```
 
+2026-10-27 起，日常恢复改用常驻的 `Cyberboss-Console.bat`（计划任务 + 独立可见窗口 + 实时落盘日志），它满足同一条「动作必须跑在任务计划里、不属于任何 agent 会话」的约束，且不需要每次手工建/删一次性任务；见[服务控制台那篇](../process/2026-10-27-service-console-window-owned-by-task-scheduler.md)。上面的 `schtasks` 配方仍适用于无人值守场景，保留作为历史记录。
+
 代价与判据：停机约 100 秒（10:44:41 → 10:46:23）；任务自身 `LastTaskResult=1` 属正常 —— 那是 `Assert-ServiceStartOutcome` 在 app-server/readyz 上判 DOWN（本项目 `dsh-acp` 不部署 app-server），**不代表机器人没起来**，判据要看 pid 文件 + 新 `cyberboss.service.*.out.log` 里的 `inbox enabled` 与 `inbox stats`。
 
 ## Alternatives considered
