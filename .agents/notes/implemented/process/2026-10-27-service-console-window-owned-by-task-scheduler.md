@@ -6,7 +6,7 @@ Status: implemented
 
 2026-10-14 已经记过一次：从 agent 会话里 `Start-Process` / `Cyberboss-Start.bat` 拉起的机器人会落在那次命令的作业对象里，命令收尾时整棵树被收割（[meinv 那篇](../bug-fix/2026-10-14-meinv-orphan-ack-echo-ledger.md) 的「运维坑」）。当时给的操作配方是临时建一个一次性计划任务。
 
-2026-10-27 又复发了：20:24 机器人日志停在 `wechat-db inbox stats`，20:46 看门狗重启后的实例卡在 `dsh request timed out: initialize`（见 [ACP initialize 超时那篇](../../proposed/bug-fix/2026-10-27-acp-initialize-timeout-wedges-startup.md)）。用户的要求是两件事：服务不要依赖 DSH 会话存活；启动和日志要在一个独立 cmd 窗口里可见。
+2026-10-27 又复发了：20:24 机器人日志停在 `wechat-db inbox stats`，20:46 看门狗重启后的实例卡在 `dsh request timed out: initialize`（见 [ACP initialize 超时那篇](../bug-fix/2026-10-27-acp-initialize-timeout-wedges-startup.md)）。用户的要求是两件事：服务不要依赖 DSH 会话存活；启动和日志要在一个独立 cmd 窗口里可见。
 
 现有入口都不满足：
 

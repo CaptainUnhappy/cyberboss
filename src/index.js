@@ -142,6 +142,16 @@ async function main() {
     process.once("exit", releaseProcessLock);
     try {
       await getApp().start();
+    } catch (error) {
+      // A failed start leaves the runtime adapter (and its child's stdio pipes)
+      // holding the event loop when start() throws before its own try/finally.
+      // Bound the process FIRST: cleanup awaits a child shutdown and a server
+      // close that can each wait on something that never answers, so a bound
+      // scheduled after cleanup is no bound at all. The timer is unref'd, so a
+      // fast cleanup still exits immediately with the startup error.
+      scheduleForcedExitAfterStartupFailure();
+      await closeRuntimeAfterFailedStart(app);
+      throw error;
     } finally {
       process.off("exit", releaseProcessLock);
       processLock.release();
@@ -160,7 +170,46 @@ async function main() {
   throw new Error(`Unknown command: ${command}`);
 }
 
-module.exports = { main };
+/**
+ * Close the runtime adapter after a failed `start()`.
+ *
+ * `CyberbossApp.start()` awaits `runtimeAdapter.initialize()` before it builds
+ * the try/finally that closes its components, so an initialize failure leaves
+ * the runtime child and its stdio pipes holding the event loop. The process then
+ * survives as a live pid with a dead bridge: the singleton check refuses every
+ * later start and the next repair has to kill a tree that looks healthy. The ACP
+ * initialize timeout observed on 2026-10-27 was exactly that shape.
+ *
+ * Cleanup is best effort: a close error must not mask the startup error.
+ */
+async function closeRuntimeAfterFailedStart(app, logger = console) {
+  try {
+    await app?.runtimeAdapter?.close?.();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    logger?.error?.(`[cyberboss] startup cleanup failed: ${message}`);
+  }
+}
+
+/**
+ * Force the process to end if a failed startup still has live handles.
+ *
+ * The timer is unref'd on purpose: when cleanup released everything, the event
+ * loop drains, `bin/cyberboss.js` sets exit code 1, and this timer never fires.
+ * It only fires when something survived cleanup - the exact case in which the
+ * process would otherwise linger with a live pid file. 20s covers
+ * runtimeAdapter.close()'s own bound (10s shutdown + 5s exit wait) plus the
+ * approval endpoint's close; an unresponsive child is cut sooner by those bounds.
+ */
+function scheduleForcedExitAfterStartupFailure({ delayMs = 20000, exit = (code) => process.exit(code) } = {}) {
+  const timer = setTimeout(() => exit(1), Math.max(0, Number(delayMs) || 0));
+  if (typeof timer.unref === "function") {
+    timer.unref();
+  }
+  return timer;
+}
+
+module.exports = { main, closeRuntimeAfterFailedStart, scheduleForcedExitAfterStartupFailure };
 
 function readFlagValue(args, flag) {
   if (!Array.isArray(args)) {
