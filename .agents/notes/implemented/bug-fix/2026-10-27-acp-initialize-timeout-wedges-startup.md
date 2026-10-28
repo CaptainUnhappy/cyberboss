@@ -41,7 +41,7 @@ Status: implemented
 ## Unresolved
 
 - **为什么两个 acp 子进程同时 initialize 会超时**：时间上高度相关，但本轮没有直接证据指出共享资源。候选：profile 目录的启动竞争（每次启动都会重写 `~/.dsh/profiles/acp/cordis.yml`，20:47:59 的 mtime 就是 bot 的子进程写的）、DSH 的 runtime/session 存储锁、机器 I/O 过载。需要在隔离环境并发启动两个 `dsh --profile acp` 复现。
-- initialize 超时本身仍会发生；本次只保证失败后不再留下僵尸、pid 让位。控制台窗口会先显示 `dsh request timed out: initialize`，再显示退出码，排障起点从"日志停在半行"变成"一行明确的启动失败"。
+- initialize 超时本身仍会发生；本次只保证失败后不再留下僵尸、pid 让位。控制台窗口会先显示 `dsh request timed out: initialize`，再显示退出码，排障起点从"日志停在半行"变成"一行明确的启动失败"。2026-10-28 补：丢帧已由客户端重发兜底，见 [ACP initialize 丢帧那篇](./2026-10-28-dsh-acp-initialize-frame-lost.md)。
 
 ## Alternatives considered
 

@@ -17,7 +17,13 @@ const os = require("node:os");
 const path = require("node:path");
 
 const { DatabaseSync } = require("node:sqlite");
-const { isRecipientId, resolveLabelToId, resolveRecipient } = require("../src/integrations/wechat-bridge/client");
+const {
+  DEFAULT_CONTACT_DB,
+  contactDbPath,
+  isRecipientId,
+  resolveLabelToId,
+  resolveRecipient,
+} = require("../src/integrations/wechat-bridge/client");
 
 function makeContactDb(rows) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wx-contacts-"));
@@ -63,4 +69,31 @@ test("an alias and a nickname resolve too; unknown or ambiguous labels resolve t
   const alias = makeContactDb([["wxid_three", "", "昵称", "Remarked"]]);
   assert.equal(resolveLabelToId("Remarked", { contactDbPath: alias }), "wxid_three");
   assert.equal(resolveLabelToId("没有这个人", { contactDbPath: alias }), "");
+});
+
+// 2026-10-28: the reader's snapshot cache moved off a full C: drive, but the bridge
+// kept looking for contact.db at the old fixed path. Every label-addressed send then
+// read as BRIDGE_BAD_RECIPIENT and fell back to the disabled Cua writer, so the bot
+// received messages and answered nobody. The contact database must follow the cache.
+test("the contact database follows the reader cache directory", () => {
+  const savedCache = process.env.CYBERBOSS_WECHAT_DB_CACHE_DIR;
+  const savedContact = process.env.CYBERBOSS_WECHAT_BRIDGE_CONTACT_DB;
+  try {
+    delete process.env.CYBERBOSS_WECHAT_BRIDGE_CONTACT_DB;
+    const cacheDir = path.join("D:", "cyberboss-data", "wechat-db-cache");
+    process.env.CYBERBOSS_WECHAT_DB_CACHE_DIR = cacheDir;
+    assert.equal(contactDbPath(), path.join(cacheDir, "contact.db"));
+
+    process.env.CYBERBOSS_WECHAT_BRIDGE_CONTACT_DB = path.join("D:", "explicit", "contact.db");
+    assert.equal(contactDbPath(), path.join("D:", "explicit", "contact.db"), "the explicit bridge path still wins");
+
+    delete process.env.CYBERBOSS_WECHAT_DB_CACHE_DIR;
+    delete process.env.CYBERBOSS_WECHAT_BRIDGE_CONTACT_DB;
+    assert.equal(contactDbPath(), DEFAULT_CONTACT_DB, "without either setting the old default is kept");
+  } finally {
+    if (savedCache === undefined) delete process.env.CYBERBOSS_WECHAT_DB_CACHE_DIR;
+    else process.env.CYBERBOSS_WECHAT_DB_CACHE_DIR = savedCache;
+    if (savedContact === undefined) delete process.env.CYBERBOSS_WECHAT_BRIDGE_CONTACT_DB;
+    else process.env.CYBERBOSS_WECHAT_BRIDGE_CONTACT_DB = savedContact;
+  }
 });

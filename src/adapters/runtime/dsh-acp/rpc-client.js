@@ -22,6 +22,10 @@ const {
 } = require("../dsh/rpc-client");
 
 const ACP_PROTOCOL_VERSION = 1;
+// How often the initialize frame is re-sent while the agent has not answered yet.
+// The dsh CLI can swallow a frame written before its ACP app starts reading stdin
+// (2026-10-28: one frame was lost for minutes; a replay was answered 44s later).
+const INITIALIZE_REPLAY_INTERVAL_MS = 5_000;
 /**
  * A `session/prompt` response arrives when the *turn* ends, not when it starts, so
  * the default 60s request timeout would kill any real task. Turns are long by
@@ -71,7 +75,7 @@ class AcpRpcClient extends DshRpcClient {
     if (!this.isRunning()) {
       this.start();
     }
-    const result = await this.request("initialize", {
+    const params = {
       protocolVersion: this.protocolVersion,
       clientCapabilities: {
         // The client offers no filesystem or terminal surface: Cyberboss answers
@@ -80,7 +84,31 @@ class AcpRpcClient extends DshRpcClient {
         terminal: false,
       },
       clientInfo: this.clientInfo,
-    }, { timeoutMs: this.initializeTimeoutMs });
+    };
+    // The dsh CLI can consume (and drop) a frame written before its ACP app starts
+    // reading stdin. Measured 2026-10-28: the first initialize frame was swallowed
+    // for minutes while replays sent seconds later were answered (one required
+    // restart answered 44s after spawn). Re-send initialize on a short interval
+    // until the overall budget expires. initialize is idempotent, and answers to
+    // the older request ids are ignored because those waiters were already dropped.
+    const deadline = Date.now() + Math.max(1, this.initializeTimeoutMs);
+    let result = null;
+    for (;;) {
+      const remaining = deadline - Date.now();
+      const attemptTimeout = Math.max(1, Math.min(remaining, INITIALIZE_REPLAY_INTERVAL_MS));
+      try {
+        result = await this.request("initialize", params, { timeoutMs: attemptTimeout });
+        break;
+      } catch (error) {
+        // Match the timeout by message: the request layer is the only producer of
+        // this text, and keeping the check textual lets a test drive the replay
+        // without constructing the private protocol error class.
+        const timedOut = String(error?.message || "").startsWith("dsh request timed out: initialize");
+        if (!timedOut || Date.now() >= deadline) {
+          throw error;
+        }
+      }
+    }
 
     const agentName = normalizeText(result?.agentInfo?.name);
     if (agentName !== EXPECTED_AGENT_NAME) {

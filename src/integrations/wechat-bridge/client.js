@@ -533,9 +533,26 @@ function isRecipientId(recipient) {
   return RECIPIENT_ID_PATTERNS.some((pattern) => pattern.test(value));
 }
 
-/** Path of the decrypted contact database the reader maintains (label -> wxid lookups). */
+/**
+ * Path of the decrypted contact database the reader maintains (label -> wxid lookups).
+ *
+ * The reader writes it into its snapshot cache, whose location is configurable. The
+ * default used to be the old fixed C: directory, so moving the cache silently broke
+ * every label-addressed send: the bridge reported BRIDGE_BAD_RECIPIENT, fell back to
+ * the Cua writer, and with Cua disabled no reply left the machine (2026-10-28, after
+ * the cache moved off a full C: drive). Deriving the path from the cache directory
+ * keeps both readers (messages and contacts) on the same snapshot.
+ */
 function contactDbPath(explicit = "") {
-  return explicit || process.env.CYBERBOSS_WECHAT_BRIDGE_CONTACT_DB || DEFAULT_CONTACT_DB;
+  if (explicit) return explicit;
+  if (process.env.CYBERBOSS_WECHAT_BRIDGE_CONTACT_DB) {
+    return process.env.CYBERBOSS_WECHAT_BRIDGE_CONTACT_DB;
+  }
+  const cacheDir = String(process.env.CYBERBOSS_WECHAT_DB_CACHE_DIR || "").trim();
+  if (cacheDir) {
+    return path.join(cacheDir, "contact.db");
+  }
+  return DEFAULT_CONTACT_DB;
 }
 
 const labelResolutionCache = new Map();
