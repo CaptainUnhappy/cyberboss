@@ -43,6 +43,7 @@ Repair-DuplicateEnvironmentKeys
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $ProjectEnvFile = Join-Path $ProjectRoot ".env"
 $ServiceScript = Join-Path $PSScriptRoot "cyberboss-service.ps1"
+$HookGuardScript = Join-Path $PSScriptRoot "cyberboss-hook-guard.ps1"
 $CanaryScript = Join-Path $PSScriptRoot "cyberboss-watchdog-canary.js"
 $ModelCanaryScript = Join-Path $PSScriptRoot "cyberboss-watchdog-model-canary.js"
 $RestartNotificationScript = Join-Path $PSScriptRoot "cyberboss-watchdog-restart-notification.js"
@@ -4314,6 +4315,25 @@ try {
   if (-not $hasMutex) {
     Write-WatchdogLog "another heartbeat check is active; this run exited"
     exit 0
+  }
+
+  # 2026-10-29: the injected hook dies with the WeChat client while every Cyberboss
+  # process keeps running, and strict account mode then refuses every outbound send.
+  # Re-hook before the snapshot is taken so a hook outage never looks like a service
+  # fault. See .agents/notes/implemented/bug-fix/2026-10-29-wechat-hook-auto-reinject.md
+  if ($Mode -ne "Status" -and (Test-Path -LiteralPath $HookGuardScript -PathType Leaf)) {
+    try {
+      $hookGuardOutput = & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $HookGuardScript -Mode Once -InvokedBy "watchdog" 2>&1
+      $hookGuardExit = $LASTEXITCODE
+      foreach ($hookGuardLine in @($hookGuardOutput)) {
+        $hookGuardText = ([string]$hookGuardLine).Trim()
+        if ($hookGuardText) {
+          Write-WatchdogLog "hook guard exit=$hookGuardExit $hookGuardText"
+        }
+      }
+    } catch {
+      Write-WatchdogLog "hook guard threw: $($_.Exception.Message)"
+    }
   }
 
   $recovery = Read-RecoveryState

@@ -15,6 +15,8 @@ const PS1_FILES_REQUIRING_BOM = [
   "scripts/cyberboss-watchdog.ps1",
   "scripts/cyberboss-service.ps1",
   "scripts/install-cyberboss-watchdog-task.ps1",
+  "scripts/cyberboss-hook-guard.ps1",
+  "scripts/install-cyberboss-hook-guard-task.ps1",
 ];
 
 function readBytes(relativePath) {
