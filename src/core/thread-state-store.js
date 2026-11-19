@@ -89,6 +89,29 @@ class ThreadStateStore {
     return this.stateByThreadId.get(threadId) || null;
   }
 
+  /**
+   * Drop a "running" flag that can no longer be closed by a runtime event.
+   *
+   * Measured 2026-11-19: a turn whose runtime died kept the thread "running"
+   * forever, and `isTurnDispatchBlocked` refused every later flush for that
+   * binding. Callers reclaim only after a long silence; see STALE_RUNNING_THREAD_MS.
+   */
+  markIdle(threadId) {
+    const normalizedThreadId = normalizeThreadId(threadId);
+    const current = this.stateByThreadId.get(normalizedThreadId);
+    if (!current) {
+      return null;
+    }
+    const next = {
+      ...current,
+      status: "idle",
+      pendingApproval: null,
+      updatedAt: new Date().toISOString(),
+    };
+    this.stateByThreadId.set(normalizedThreadId, next);
+    return next;
+  }
+
   resolveApproval(threadId, status = "running") {
     const current = this.stateByThreadId.get(threadId);
     if (!current) {

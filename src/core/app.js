@@ -98,6 +98,17 @@ const MAX_PENDING_INBOUND_BATCH_TEXT_CHARS = 24_000;
 const MAX_PENDING_INBOUND_BATCH_ATTACHMENTS = 10;
 const PENDING_INBOUND_COMMIT_RETRY_BASE_MS = 15_000;
 const PENDING_INBOUND_COMMIT_RETRY_MAX_MS = 5 * 60_000;
+// A scope whose collection window expired while an in-flight turn (or a turn gate
+// that was never released) still owned the binding used to be skipped with no retry
+// at all. Measured 2026-11-19: 12 burst messages from one chat sat undelivered for
+// 40+ minutes with dispatchAttemptCount=0, and only a manual restart replayed them.
+// See .agents/notes/implemented/bug-fix/2026-11-19-pending-inbound-blocked-flush-stall.md
+const PENDING_INBOUND_BLOCKED_RETRY_BASE_MS = 5_000;
+const PENDING_INBOUND_BLOCKED_RETRY_MAX_MS = 60_000;
+// A runtime turn that has produced no event for this long can no longer deliver a
+// terminal event; treating it as "running" forever blocked the same flush. Delta
+// events refresh the timestamp, so a genuinely long turn keeps itself alive.
+const STALE_RUNNING_THREAD_MS = 30 * 60_000;
 /**
  * A wedged runtime refuses every prompt with the same error, so surfacing it once
  * per window is enough; a new incident restarts the clock. See
@@ -203,6 +214,7 @@ class CyberbossApp {
     this.pendingInboundFlushScopeKeys = new Set();
     this.pendingInboundFlushTimers = new Map();
     this.pendingInboundPostDispatchCommits = new Map();
+    this.pendingInboundBlockedRetryByScope = new Map();
     this.pendingSharedContentInboundByScope = this.pendingInboundStore.snapshotSharedMap();
     this.turnBoundaryScopeKeys = new Set();
     // Source ids of `!!` inbounds whose cancel actually went out. The turn text
@@ -2746,7 +2758,25 @@ class CyberbossApp {
     }
     const threadId = this.runtimeAdapter.getSessionStore().getThreadIdForWorkspace(bindingKey, workspaceRoot);
     const threadState = threadId ? this.threadStateStore.getThreadState(threadId) : null;
-    return threadState?.status === "running" || hasRpcId(threadState?.pendingApproval?.requestId);
+    if (!threadState) {
+      return false;
+    }
+    if (threadState.status === "running") {
+      // A runtime that died before emitting a terminal event leaves the thread
+      // "running" forever, which blocked the same flush as the leaked gate above.
+      // Every reply delta refreshes updatedAt, so a live turn is never reclaimed.
+      const updatedAtMs = Date.parse(normalizeText(threadState.updatedAt));
+      if (Number.isFinite(updatedAtMs) && Date.now() - updatedAtMs >= STALE_RUNNING_THREAD_MS) {
+        this.threadStateStore.markIdle(threadId);
+        console.error(
+          `[cyberboss] released a stale running thread thread=${threadId} `
+          + `idleMs=${Date.now() - updatedAtMs}`
+        );
+        return false;
+      }
+      return true;
+    }
+    return hasRpcId(threadState.pendingApproval?.requestId);
   }
 
   restoreReplyObligationTargets() {
@@ -3335,12 +3365,17 @@ class CyberbossApp {
     return true;
   }
 
-  restorePendingInboundFlushTimers() {    for (const scopeKey of this.pendingInboundByScope.keys()) {
-      this.schedulePendingInboundFlush(scopeKey);
+  restorePendingInboundFlushTimers() {
+    for (const scopeKey of this.pendingInboundByScope.keys()) {
+      // A scope restored from disk usually has its quiet window in the past, and a
+      // plain schedule returns false for it - the startup flush only ran once, so a
+      // restart that happened while the turn gate was held left the batch stranded.
+      // Arm a near-future retry so restore always produces an attempt.
+      this.schedulePendingInboundFlush(scopeKey, { retryDelayMs: 1_000 });
     }
   }
 
-  schedulePendingInboundFlush(scopeKey) {
+  schedulePendingInboundFlush(scopeKey, { retryDelayMs = 0 } = {}) {
     const normalizedScopeKey = normalizeText(scopeKey);
     const draft = this.pendingInboundByScope.get(normalizedScopeKey);
     if (!normalizedScopeKey || !draft) {
@@ -3352,10 +3387,15 @@ class CyberbossApp {
     const revokeGate = typeof this.resolvePendingWeFlowRevokeGate === "function"
       ? this.resolvePendingWeFlowRevokeGate(normalizedScopeKey)
       : null;
+    const requestedRetryMs = Number(retryDelayMs);
+    const retryAtMs = Number.isFinite(requestedRetryMs) && requestedRetryMs > 0
+      ? Date.now() + requestedRetryMs
+      : 0;
     const deadlineMs = Math.max(
       Number.isFinite(quietUntilMs) ? quietUntilMs : 0,
       Number.isFinite(nextDispatchAtMs) ? nextDispatchAtMs : 0,
-      Number.isFinite(revokeGate?.retryAtMs) ? revokeGate.retryAtMs : 0
+      Number.isFinite(revokeGate?.retryAtMs) ? revokeGate.retryAtMs : 0,
+      retryAtMs
     );
     this.clearPendingInboundFlushTimer(normalizedScopeKey);
     if (!deadlineMs || deadlineMs <= Date.now()) {
@@ -3410,6 +3450,48 @@ class CyberbossApp {
   clearPendingInboundFlushTimers() {
     for (const scopeKey of [...(this.pendingInboundFlushTimers?.keys?.() || [])]) {
       this.clearPendingInboundFlushTimer(scopeKey);
+    }
+  }
+
+  /**
+   * Re-arm a flush that was skipped because a turn still owned the binding.
+   *
+   * Returns the delay it armed. Backoff is 5s, 10s, 20s, 40s, then 60s: a real
+   * turn can take minutes, and a blocked batch must not spin. The counter resets
+   * as soon as the scope reaches the dispatch path again.
+   */
+  armPendingInboundBlockedRetry(scopeKey) {
+    const normalizedScopeKey = normalizeText(scopeKey);
+    if (!normalizedScopeKey) {
+      return 0;
+    }
+    const previous = this.pendingInboundBlockedRetryByScope?.get(normalizedScopeKey) || {};
+    const count = Math.min(16, Math.max(0, Number(previous.count) || 0) + 1);
+    const delayMs = Math.min(
+      PENDING_INBOUND_BLOCKED_RETRY_MAX_MS,
+      PENDING_INBOUND_BLOCKED_RETRY_BASE_MS * (2 ** Math.min(5, count - 1))
+    );
+    const lastLoggedAtMs = Number(previous.lastLoggedAtMs) || 0;
+    const nowMs = Date.now();
+    const shouldLog = !lastLoggedAtMs || nowMs - lastLoggedAtMs >= 10 * 60_000;
+    this.pendingInboundBlockedRetryByScope?.set(normalizedScopeKey, {
+      count,
+      lastLoggedAtMs: shouldLog ? nowMs : lastLoggedAtMs,
+    });
+    this.schedulePendingInboundFlush(normalizedScopeKey, { retryDelayMs: delayMs });
+    if (shouldLog) {
+      console.warn(
+        `[cyberboss] pending inbound blocked by an in-flight turn; retry in ${Math.round(delayMs / 1000)}s `
+        + `scope=${normalizedScopeKey} attempt=${count}`
+      );
+    }
+    return delayMs;
+  }
+
+  clearPendingInboundBlockedRetry(scopeKey) {
+    const normalizedScopeKey = normalizeText(scopeKey);
+    if (normalizedScopeKey) {
+      this.pendingInboundBlockedRetryByScope?.delete(normalizedScopeKey);
     }
   }
 
@@ -3731,8 +3813,12 @@ class CyberbossApp {
           ignoreBoundary,
           ignorePendingFlush: true,
         })) {
+          // Keep the batch alive. Skipping with no retry stranded the whole burst
+          // until the next inbound message or a restart (2026-11-19).
+          this.armPendingInboundBlockedRetry(scopeKey);
           continue;
         }
+        this.clearPendingInboundBlockedRetry(scopeKey);
         const pendingDispatch = this.mergePendingInboundDraft(activeDraft);
         if (!pendingDispatch?.prepared) {
           if (typeof this.removePendingInboundScope === "function") {
