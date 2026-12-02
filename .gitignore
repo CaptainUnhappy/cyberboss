@@ -121,3 +121,10 @@ tools/**/*.pyd
 tools/**/*.node
 tools/**/__pycache__/
 tools/**/node_modules/
+
+# Vendored clones with their own .git - same policy as tools/Seep-Reverse-Lab:
+# keep the checkout on disk, reinstall instead of committing.
+#   tools/jqr     <- https://github.com/ssq123123/jqr.git (inject bridge, ~380 MB)
+#   tools/helper  <- https://github.com/Prometheus-first/helper (WxBot framework)
+tools/jqr/
+tools/helper/
