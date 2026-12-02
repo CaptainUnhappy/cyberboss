@@ -683,6 +683,7 @@ class CyberbossApp {
         && (this.config.wechatCuaEnabled || this.config.wechatImageUpgradeClick)
         ? (peer) => this.openChatForImageUpgrade(peer)
         : null,
+      earlyPreviewDelivery: this.config.wechatDbEarlyPreviewDelivery,
       imageUpgradeWaitMs: this.config.wechatDbImageUpgradeWaitMs,
       // A video's body only exists after the client PLAYS it, and playing is a click on
       // the bubble - so this is the click tool's first production caller. Same gating as
@@ -3901,6 +3902,20 @@ class CyberbossApp {
           if (typeof this.schedulePendingInboundFlush === "function") {
             this.schedulePendingInboundFlush(scopeKey);
           }
+          continue;
+        }
+        // A burst that contains a picture is buffered in TWO drafts (text batch +
+        // shared content). The text must not flush on its own quiet window while the
+        // picture is still waiting for its better copy - that is exactly how one
+        // "总结 + 图" burst became two turns (2026-12-02 13:50). Wait for the shared
+        // promotion, which merges both into a single prepared message.
+        const sharedPending = [...(this.pendingSharedContentInboundByScope?.values?.() || [])].some(
+          (shared) => shared
+            && shared.bindingKey === activeDraft.bindingKey
+            && shared.workspaceRoot === activeDraft.workspaceRoot
+        );
+        if (sharedPending) {
+          this.schedulePendingInboundFlush(scopeKey, { retryDelayMs: 2_000 });
           continue;
         }
         // Hold an image batch while the reader is still upgrading its preview:

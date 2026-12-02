@@ -63,6 +63,10 @@ class WechatDbInboxSource {
     replayOnStart = false,
     replayLimit = DEFAULT_REPLAY_LIMIT,
     imageUpgrade = null,
+    // Operator preference (2026-12-02): hand a picture over only after the better
+    // copy has had its chance; the early "preview first" handover produced a second
+    // turn for the same message (localId=1665).
+    earlyPreviewDelivery = true,
     imageUpgradeWaitMs = 2_500,
     imageUpgradeCooldownMs = 30_000,
     imageUpgradeNoticeMs = 2_500,
@@ -101,6 +105,7 @@ class WechatDbInboxSource {
     // Injected: opening a conversation is the ONE thing here that takes the
     // foreground, so a test can assert the cooldown without a live client.
     this.imageUpgrade = typeof imageUpgrade === "function" ? imageUpgrade : null;
+    this.earlyPreviewDelivery = earlyPreviewDelivery !== false;
     this.imageUpgradeWaitMs = imageUpgradeWaitMs;
     this.imageUpgradeCooldownMs = imageUpgradeCooldownMs;
     // How long a poll waits for the original of a picture it has ALREADY handed
@@ -874,7 +879,19 @@ class WechatDbInboxSource {
     // the whole image budget. The operator's rule is the other way round: the
     // formal reply may be late, the acknowledgement may not.
     for (const item of batch) {
+      if (!this.earlyPreviewDelivery) {
+        // Operator preference (2026-12-02): wait for the better copy instead of
+        // handing the preview over early. The main loop below still delivers it,
+        // just after the upgrade wait.
+        break;
+      }
       if (item.echo || !isDeliverable(item.message, { firstSnapshot, replayIds })) {
+        continue;
+      }
+      if (this.state.seenIds.includes(normalizeText(item.message.id))) {
+        // A row already handed over by ANY path (shared content, normal loop) must
+        // never be handed over again as "early preview": 2026-12-02 localId=1665
+        // was delivered twice and produced two turns for one picture.
         continue;
       }
       const pending = this.pendingImageUpgradeFor(item.message.id);
@@ -1018,6 +1035,11 @@ class WechatDbInboxSource {
         );
       }
       this.rememberSeen(message.id);
+      if (normalizeText(message?.imageQuality)) {
+        // Any path that handed this picture over must also close the early-preview
+        // door for it; otherwise the next poll offers the same row again.
+        this.rememberImageHandedOver(message.id);
+      }
       seen.add(message.id);
     }
     await this.notifyPendingImageUpgrades(snapshots);

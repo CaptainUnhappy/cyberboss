@@ -221,6 +221,9 @@ function readConfig() {
     // distinguishes "unset" (undefined) from "explicitly off" (false).
     wechatDbImageUpgrade: readOptionalBoolEnv("CYBERBOSS_WECHAT_DB_IMAGE_UPGRADE") !== false,
     wechatDbImageUpgradeWaitMs: readIntEnv("CYBERBOSS_WECHAT_DB_IMAGE_UPGRADE_WAIT_MS") || 2_500,
+    // Hand a picture over only after the better copy has had its chance (default on
+    // for compatibility; the operator turns it off so a burst is ONE turn).
+    wechatDbEarlyPreviewDelivery: readOptionalBoolEnv("CYBERBOSS_WECHAT_DB_EARLY_PREVIEW") !== false,
     // Dedicated switch for the "click the conversation so WeChat downloads the
     // original" upgrade, so it can run without enabling the whole CUA stack
     // (inbox polling, writer, foreground sending) - measured 2026-12-01: CUA is
