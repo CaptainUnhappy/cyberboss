@@ -31,6 +31,21 @@ def extract_url(text: str) -> str:
     return match.group(0).rstrip("，。,.）)")
 
 
+def resolve_share_url(url: str) -> str:
+    """v.douyin.com/xxxx is a redirect; upstream only parses /video/<id> forms."""
+    if "v.douyin.com" not in url and "iesdouyin.com/share" not in url:
+        return url
+    try:
+        from curl_cffi import requests as cffi_requests
+    except Exception as exc:  # noqa: BLE001
+        raise SystemExit(f"curl_cffi is required to resolve short links: {exc}")
+    response = cffi_requests.get(url, impersonate="chrome", allow_redirects=True, timeout=20)
+    final = str(getattr(response, "url", "") or "")
+    if not re.search(r"/(?:video|note|slides)/\d+", final):
+        raise SystemExit(f"share link did not resolve to a work URL: {final[:160]}")
+    return final
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("text", help="share text or URL")
@@ -40,7 +55,7 @@ def main() -> int:
     parser.add_argument("--json", default="", help="write the parsed work info here")
     args = parser.parse_args()
 
-    url = extract_url(args.text)
+    url = resolve_share_url(extract_url(args.text))
     cookies, _ = init()
     api = DouyinAPI()
     payload = api.get_work_info(cookies, url)

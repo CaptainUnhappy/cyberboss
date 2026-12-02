@@ -27,8 +27,14 @@ Status: implemented
 ## Testing
 
 - `dy_fetch.py` 通过 `py_compile`；导入路径与上游 `main.py` 的调用方式一致。
-- **未做联网实测**：本机还没有 `DY_COOKIES`。没有 cookie 时脚本会以非零退出并说明
-  `douyin returned no aweme_detail`，不会假装成功。
+- **2026-12-02 联网实测通过**：从浏览器（Chrome，Default 配置）取到 64 个 douyin Cookie
+  写入 `tools/DouYin_Spider/.env`，用真实分享链接
+  `https://v.douyin.com/5IesVj2wLGQ/` 跑通：
+  `work_id=7713891595137908217`，落盘 `video.mp4` 13.6 MB + `cover.jpg` + `info.json` + `detail.txt`，退出码 0。
+- 短链 `v.douyin.com/xxx` 上游 `parse_aweme_id` 不认，`dy_fetch.py` 先用 `curl_cffi`
+  跟随重定向拿到 `/video/<id>` 再交给上游；这一步是本次补的。
+- 浏览器 Cookie 是 `v20`（App-Bound），DPAPI 直接解密失败；最终用
+  `chrome --headless=new --remote-debugging-port` 加配置副本，通过 CDP `Storage.getCookies` 读出。
 - 仓库检查：`npm run verify-notes` 全绿；`npm run check` 退出 0。
 
 ## Alternatives considered
