@@ -1,0 +1,110 @@
+{
+  "generated_at": "2026-10-29T11:48:22.937Z",
+  "files": [
+    {
+      "path": "AGENTS.md",
+      "bytes": 1680,
+      "sha256": "dbf8ddada582771ffcad179e2d833fd5e3b45c17ae5a6de0dc528471260924d3"
+    },
+    {
+      "path": "browser.cmd",
+      "bytes": 46,
+      "sha256": "3e4f2ec87fa87906f73113e4c0ccad70715bd4a0e66e6aa7ec435d9a7b5a9763"
+    },
+    {
+      "path": "check.cmd",
+      "bytes": 174,
+      "sha256": "9e88305d29c2f9a5c2f5a1f74523d45459270ec625605216203da9d8ebe40142"
+    },
+    {
+      "path": "docs/browser.html",
+      "bytes": 1440,
+      "sha256": "7720c8a9c438c89f5f4582ff819c850bdaed642bbf436960a651ea2724615a05"
+    },
+    {
+      "path": "docs/history.md",
+      "bytes": 565,
+      "sha256": "f4485b0db51cc37a0dbe36e77a9d4a267c3c4b938bac346e34e1221571ebdfc2"
+    },
+    {
+      "path": "docs/licenses/NODE-LICENSE.txt",
+      "bytes": 157606,
+      "sha256": "148eacf7863ef4329224a29398623077200a27194aa075569faf4a0a85566ca5"
+    },
+    {
+      "path": "docs/licenses/USERSCRIPT-MIT.txt",
+      "bytes": 257,
+      "sha256": "a9d9f8ab2793d14d218148b8ab217d09d4a4b4dcef807b0b6f787d33da4b7ae2"
+    },
+    {
+      "path": "docs/operations.md",
+      "bytes": 852,
+      "sha256": "364543927b4e2acfe126aae49e41e77aea93d453ece3c6559e426a905dd5ef66"
+    },
+    {
+      "path": "docs/package.json",
+      "bytes": 540,
+      "sha256": "399a660749500e0b34de4e4eaa743834a17a59ae8a534b7ede898efdd8407c5a"
+    },
+    {
+      "path": "docs/spec.md",
+      "bytes": 876,
+      "sha256": "eea4fc6fa0ba6ba6accbbe66a5808b22767693fe9423c9ea5173d62302867c96"
+    },
+    {
+      "path": "docs/status.md",
+      "bytes": 1303,
+      "sha256": "503bf77ac781f106c9b04f520cd82e816623c1675eb8c4d97eb52cb34b557ea4"
+    },
+    {
+      "path": "run.cmd",
+      "bytes": 249,
+      "sha256": "843c6acbcf4cdbacf9cd11f5d16fc4a83f364a8e5a10856ce4e57027e6abf52a"
+    },
+    {
+      "path": "runtime/node/node.exe",
+      "bytes": 92825416,
+      "sha256": "3602f2bb1a10f2cbab4c36886218a33c1ab3db87290e73b033c46c77147d0237"
+    },
+    {
+      "path": "start.cmd",
+      "bytes": 249,
+      "sha256": "843c6acbcf4cdbacf9cd11f5d16fc4a83f364a8e5a10856ce4e57027e6abf52a"
+    },
+    {
+      "path": "test/samples/live-smoke.json",
+      "bytes": 371,
+      "sha256": "4894e2d00f289a1e515b687f075513954e8c11b363156afc5c1c58d3a54a574a"
+    },
+    {
+      "path": "test/samples/portability.json",
+      "bytes": 971,
+      "sha256": "2094d954b4f732fa98a12d2c483781635fd1163cd3498851310f72d24acdee63"
+    },
+    {
+      "path": "test/scripts/about.txt",
+      "bytes": 152,
+      "sha256": "b294cfcfd67839ff1f2974956fb891f9d43e8d354924277529445b72b83c0005"
+    },
+    {
+      "path": "tools/downloader/berry-589878.user.js",
+      "bytes": 211840,
+      "sha256": "d037a0365d4328ba8eb7781ec0a1726093cd50d51ee0a16c910d706d7406283d"
+    },
+    {
+      "path": "tools/downloader/run-public-download.mjs",
+      "bytes": 6619,
+      "sha256": "47aca728f2ac4ce9107a80859c2dd9845bc767d1723717f34aa35d7eecd5502f"
+    },
+    {
+      "path": "tools/downloader/source.json",
+      "bytes": 349,
+      "sha256": "170e87dc7ee52d80cc87a5652c0a88dfffd92d3077399a1d247ad27fff4ac79e"
+    },
+    {
+      "path": "tools/entry.mjs",
+      "bytes": 4732,
+      "sha256": "97f7520ad436ba3e4cc95ee00f2fa2fba1dc3f9f265562dda07b24183879174c"
+    }
+  ]
+}

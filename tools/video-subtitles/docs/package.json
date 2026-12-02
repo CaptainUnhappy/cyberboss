@@ -1,0 +1,10 @@
+{
+  "id": "video-subtitles-win64",
+  "title": "视频转字幕（B接口）",
+  "target": "Windows x64",
+  "built_at": "2026-10-24T10:24:01.518142+00:00",
+  "template_sha256": "44c6673920091913a142807dc0f776da8abe000dfaf7fc2e39a42b347eab8717",
+  "network_required_for_work": true,
+  "source_project_not_required": true,
+  "external_runtime_install_required": false
+}

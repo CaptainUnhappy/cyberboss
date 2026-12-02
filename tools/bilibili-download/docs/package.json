@@ -1,0 +1,16 @@
+{
+  "id": "bilibili-download-win64",
+  "title": "B站视频下载",
+  "requiredFiles": [
+    "runtime/node/node.exe",
+    "tools/downloader/berry-589878.user.js",
+    "tools/downloader/source.json",
+    "tools/downloader/run-public-download.mjs"
+  ],
+  "target": "Windows x64",
+  "built_at": "2026-10-24T10:24:01.516792+00:00",
+  "template_sha256": "44c6673920091913a142807dc0f776da8abe000dfaf7fc2e39a42b347eab8717",
+  "network_required_for_work": true,
+  "source_project_not_required": true,
+  "external_runtime_install_required": false
+}

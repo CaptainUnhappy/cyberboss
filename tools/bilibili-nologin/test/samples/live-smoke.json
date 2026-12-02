@@ -1,0 +1,13 @@
+{
+  "package": "bilibili-nologin-win64",
+  "passed": true,
+  "operation": "live cookie-free comment export using moved package",
+  "comments": 176,
+  "root_comments": 95,
+  "replies": 81,
+  "raw_response_hashes_checked": 42,
+  "system_node_git_not_in_path": true,
+  "browser_extension_enabled_tested": false,
+  "browser_script_official_release_digest_verified": true,
+  "verified_at": "2026-10-24T10:27:56.252231+00:00"
+}

@@ -1,0 +1,360 @@
+{
+  "repository": "https://github.com/vruses/beefreely.git",
+  "commit": "b6999417a4125f58b682bf9a37a527a508a37b3b",
+  "branch": "master",
+  "tracked_source_unchanged": true,
+  "files": [
+    {
+      "path": ".claude/skills/playwright-cli/SKILL.md",
+      "sha256": "e9e1015dc90240f81c16543ce2829c42108b26c08b8d62600a5312da1bd3e009"
+    },
+    {
+      "path": ".claude/skills/playwright-cli/references/element-attributes.md",
+      "sha256": "f9ccaf85f43b7fa522a48ece60e3f18f10d43cb509ebd48a010eefbd0cd4f47a"
+    },
+    {
+      "path": ".claude/skills/playwright-cli/references/playwright-tests.md",
+      "sha256": "8da5c537cf6335c1e7590d5418b9a68c9007fd5851aa58331530e09f6ec06b78"
+    },
+    {
+      "path": ".claude/skills/playwright-cli/references/request-mocking.md",
+      "sha256": "f1f6e6360309394bd457e1a9f78a66b1abd016a29d463a1e1215f168458a6fcd"
+    },
+    {
+      "path": ".claude/skills/playwright-cli/references/running-code.md",
+      "sha256": "511fab7eab47171768d9f73048febe99fcbf6c7d9311984f9abeb2759ae47c07"
+    },
+    {
+      "path": ".claude/skills/playwright-cli/references/session-management.md",
+      "sha256": "32727436c51ca8a105eeabf8db958e4483acb23dd7f6ac4ceade16f26e940b5b"
+    },
+    {
+      "path": ".claude/skills/playwright-cli/references/spec-driven-testing.md",
+      "sha256": "788edd013ffc0e9ce78ce03b3fd3d1e495263bf39490014c15c3139846092ab5"
+    },
+    {
+      "path": ".claude/skills/playwright-cli/references/storage-state.md",
+      "sha256": "4e635862dbf7d5832b0c72052f733651c94e21ca650b1e93b29d0d33ba849cc3"
+    },
+    {
+      "path": ".claude/skills/playwright-cli/references/test-generation.md",
+      "sha256": "4e06520311becf84b115645dd6a088db67f81e8c928edf7a3019acc8d66592e9"
+    },
+    {
+      "path": ".claude/skills/playwright-cli/references/tracing.md",
+      "sha256": "678d3e9ad0d03349315cb0a097905e3708530d8e03d66f33a2040a7b6b8b44a8"
+    },
+    {
+      "path": ".claude/skills/playwright-cli/references/video-recording.md",
+      "sha256": "a3ce78876f25867c8f9f3b9aedc66c405facdad984d7fa270ff518fa9af89149"
+    },
+    {
+      "path": ".github/ISSUE_TEMPLATE/bug_report.yml",
+      "sha256": "f6e0b5edff59561a2bba19d6cddd25c9aa6661acf888dd8bb03b52f8f90aee60"
+    },
+    {
+      "path": ".github/ISSUE_TEMPLATE/config.yml",
+      "sha256": "de02f18c930fcf86c9642da4ea1afc4f1612097b081fb475338876e1de31b46f"
+    },
+    {
+      "path": ".github/ISSUE_TEMPLATE/feature_request.yml",
+      "sha256": "bfae92778bbc16d6f0033d2ae557d10293369f15c556ca29a991c47349cdf710"
+    },
+    {
+      "path": ".github/workflows/ci.yml",
+      "sha256": "69f1b779cc45a079b1cda00dbebe5dece948e2cf23edfc9f3e6c26e312ff6b93"
+    },
+    {
+      "path": ".github/workflows/release.yml",
+      "sha256": "0e0837cc193887e15f4ef9262d28574e760062dd21cc68916b7b15e68052e7d9"
+    },
+    {
+      "path": ".gitignore",
+      "sha256": "3dd25d2e5129a0706226111b1d08519d56779e9de03a87c167f789a8ce60eeb9"
+    },
+    {
+      "path": "AGENTS.md",
+      "sha256": "acda183fd818261ffd82b79ce67ad821fdd9ba195b84681bfc44c2e6dfdf2dbd"
+    },
+    {
+      "path": "CHANGELOG.md",
+      "sha256": "e2656d76a040155a7316e5d20183cd5f26dbd117c2503ba46dbb4bc01b84678a"
+    },
+    {
+      "path": "LICENSE",
+      "sha256": "dbc071eaf85bff9d1cc33548ae4296defcfc86d2f4730fe5de4e390a01769f74"
+    },
+    {
+      "path": "README.md",
+      "sha256": "f4d4fc46ee2724f60cba8c91a53805abc006faa05b1d8a1bfbae5ac7388ecab5"
+    },
+    {
+      "path": "biome.json",
+      "sha256": "dc00b5f7e61622df2883f62335834a970cba0a49cd688886966a7648b2f86427"
+    },
+    {
+      "path": "dev_notes.md",
+      "sha256": "6e47db612a77d8f34c140728f8d3e6c9a19414c16674f2ec803b36d3dc30efa1"
+    },
+    {
+      "path": "lefthook.yml",
+      "sha256": "2a8277bd5e666ee6d964afaf42d56d80135bd64321b068af40ae20d8256ce064"
+    },
+    {
+      "path": "package.json",
+      "sha256": "91a9f50953007bd540911aa0c6c986d228b1e167eee897275d1ef353dcb42c9c"
+    },
+    {
+      "path": "pnpm-lock.yaml",
+      "sha256": "dd43e0eeba26131e40dee241d0c816306cc56914c4f577e4330b0321aae94f1b"
+    },
+    {
+      "path": "renovate.json",
+      "sha256": "86558b1c9371f0450a6dbb235ad35e1ba9a85c2077ba74a762b8081c3b9d6605"
+    },
+    {
+      "path": "src/bilibili/live/hooks/plugin/playHistory/index.ts",
+      "sha256": "a98a34393bb1516cb8d9fb7d6de4168b60ad5571bb69ef9c2700637fe1de4bd4"
+    },
+    {
+      "path": "src/bilibili/live/hooks/plugin/playHistory/useHistoryReport.ts",
+      "sha256": "28d8029164b771abd9f5ec3bd75a0641c094f34d0778c1cb30df80534c3411f8"
+    },
+    {
+      "path": "src/bilibili/live/hooks/plugin/playHistory/useLiveDetail.ts",
+      "sha256": "08c9419de90a8d085491e5fa7d7d6077ae2281bae606544850fa42a2d345c601"
+    },
+    {
+      "path": "src/bilibili/live/index.ts",
+      "sha256": "a3507e2491a6c72de66c52d35173dca9f4c43c531364c532cedaa645b7d05d48"
+    },
+    {
+      "path": "src/bilibili/search/hooks.ts",
+      "sha256": "7f84399081b714a318aaddafc98f487c1c96ef03edb25c57e0d222dca1ef9a7e"
+    },
+    {
+      "path": "src/bilibili/search/index.ts",
+      "sha256": "386c8841f47a112fce66063de8ee0630c7e2778a85b4b870365eee70c141c22c"
+    },
+    {
+      "path": "src/bilibili/shared/hooks.ts",
+      "sha256": "c2e8f4eb1d1d82db482f08c51e47aa110d5f730374590be72dbd4ff41c317ba1"
+    },
+    {
+      "path": "src/bilibili/shared/index.ts",
+      "sha256": "d7517ac548c0e27bbe6bff109b3116324b23950d64ff43dd568aca6093c4d7bf"
+    },
+    {
+      "path": "src/bilibili/shared/model/constants.ts",
+      "sha256": "6cba36d798675d861673919250bbbc8b59c8a04b250baa0aa3be04c999688037"
+    },
+    {
+      "path": "src/bilibili/shared/model/types.ts",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "src/bilibili/space/hooks.ts",
+      "sha256": "4e70f64e0930decac99e2a182350baf9e52957344f47c3e43728597ee7100bf7"
+    },
+    {
+      "path": "src/bilibili/space/index.ts",
+      "sha256": "543f4eb9001968297847af64a82745c3e55b07c651f2a90990bf8ef44b7d6b60"
+    },
+    {
+      "path": "src/bilibili/space/model/constants.ts",
+      "sha256": "317458436b7e35d66356ce084a5e4e45812e274a89818223d121f12d12d2f7f4"
+    },
+    {
+      "path": "src/bilibili/www/bangumi/hooks/index.ts",
+      "sha256": "a6cc1370e421a24d9a7eb42b555d0378e1ab7946d29f46a99d8832a2b341fd40"
+    },
+    {
+      "path": "src/bilibili/www/bangumi/hooks/plugin/playHistory/index.ts",
+      "sha256": "986f594b41729720d37420fd82a3b1e86be24de6d02c5015620bd517198938fe"
+    },
+    {
+      "path": "src/bilibili/www/bangumi/hooks/plugin/playHistory/useBangumiDetail.ts",
+      "sha256": "213433f057ce4f28b3c640e927e90accae1b982fb5ae487bfb2787b0a8be700c"
+    },
+    {
+      "path": "src/bilibili/www/bangumi/hooks/plugin/playHistory/useCover.ts",
+      "sha256": "23e0f99747617d9cc9e37fdec0a85e69233a48ac1a163c453d9c0df961203e77"
+    },
+    {
+      "path": "src/bilibili/www/bangumi/index.ts",
+      "sha256": "87003931cf21695a5e344723ac2b90b0b70c481c7657e40e408f321e9973a719"
+    },
+    {
+      "path": "src/bilibili/www/bangumi/model/types.ts",
+      "sha256": "1aceb9a43bce6e15a92c1709846edf7b12057f3859fa8745ba50fc0da5e45278"
+    },
+    {
+      "path": "src/bilibili/www/history/hooks.ts",
+      "sha256": "cd11068f280c0d9bfe9e61d9d4242d021d8353e0a89186ffb39a79ea33a53c94"
+    },
+    {
+      "path": "src/bilibili/www/history/index.ts",
+      "sha256": "1a1836c969d62baf6a31c12f4245a0d7830a8cf5add8a7312582b949daa2eea6"
+    },
+    {
+      "path": "src/bilibili/www/history/model/types.ts",
+      "sha256": "caced0157c6f7accb6e9a5962b4e4a58b1af591a6a1d13fac05cfdf2c32a36eb"
+    },
+    {
+      "path": "src/bilibili/www/index.ts",
+      "sha256": "d2f61f4f6d6160fcba12ebc88006ff5299b8b82ccbaa7e20ab366afe63cf089e"
+    },
+    {
+      "path": "src/bilibili/www/opus/hooks/plugin/readHistory/index.ts",
+      "sha256": "75345b1bbf3107716a703bdec2f0180c10720df33c967163a7fe72cd75b569de"
+    },
+    {
+      "path": "src/bilibili/www/opus/hooks/plugin/readHistory/useHistoryReport.ts",
+      "sha256": "47fad4e416687b60388f576961d78322d2b37da0985aef95dd17854c3eaf4c32"
+    },
+    {
+      "path": "src/bilibili/www/opus/index.ts",
+      "sha256": "f2418d8a16cbcd4fcd196c27888527ca2526dfa4e657e0d3c27492ba9bc4e218"
+    },
+    {
+      "path": "src/bilibili/www/video/apiConfig.ts",
+      "sha256": "560490f64f264a97411134668db431bf33e2472e3405a75a57acea9206aa1207"
+    },
+    {
+      "path": "src/bilibili/www/video/hooks/index.ts",
+      "sha256": "e8fb859b544b42c6d02111752bca8ff10b455d9d5d8ceaa3f8737351f46a7c7f"
+    },
+    {
+      "path": "src/bilibili/www/video/hooks/plugin/playHistory/index.ts",
+      "sha256": "34cd1f4c4e8d04f57eb5d6b11baf401b4ccee7b69620fc5079ec8fe63ece3943"
+    },
+    {
+      "path": "src/bilibili/www/video/hooks/plugin/playHistory/useHeartbeat.ts",
+      "sha256": "b74684e69d84577b6278d75267486afa3fbd316df35fe996001fd7bb2564b391"
+    },
+    {
+      "path": "src/bilibili/www/video/hooks/plugin/playHistory/usePlayHistory.ts",
+      "sha256": "ce3f206f565f65786f3074477d12cde5567d3adafe2be6e2100ee33ab2410246"
+    },
+    {
+      "path": "src/bilibili/www/video/hooks/plugin/playHistory/useVideoDetail.ts",
+      "sha256": "0a3c2d0edd870890a06d06a385a8193d210c3ca0ac0b1f940ed64a34c46af21c"
+    },
+    {
+      "path": "src/bilibili/www/video/hooks/useCrypt.ts",
+      "sha256": "b615806445070bdcccdb277a6d0544e0113f051d65884ddaf5de64eed75f550c"
+    },
+    {
+      "path": "src/bilibili/www/video/hooks/useSubtitle.ts",
+      "sha256": "fd8c882b453d49597b69b8b89901be599254d7fdbf0d48dabf7a78906d183217"
+    },
+    {
+      "path": "src/bilibili/www/video/index.ts",
+      "sha256": "b067840b292e3827c5089d0d7208bc209877d3128071f07ff8df1433985c2e0e"
+    },
+    {
+      "path": "src/bilibili/www/video/model/DmWebView.ts",
+      "sha256": "e59139f3caccabea5a2bb6bbefadc67b86db9823b21398c81df7426ad526bb50"
+    },
+    {
+      "path": "src/bilibili/www/video/model/constants.ts",
+      "sha256": "cdf47410ee858f3d99626cdd5c0ad81634b2d28877adc068762a27375270aa17"
+    },
+    {
+      "path": "src/bilibili/www/video/model/types.ts",
+      "sha256": "cb2451e1657a34d6ccb31e8832ab233115d0888c7fb358a6781d87967bef4dcf"
+    },
+    {
+      "path": "src/constants/index.ts",
+      "sha256": "9b46a6d95a6235d165483b6c8aa27704e8827942f59b6e169fb5845ef1b6afd9"
+    },
+    {
+      "path": "src/constants/sign.ts",
+      "sha256": "5270753a84d743ab68bd98c896937b2c0452ddc3aba3c25da60cd2c981b6eb70"
+    },
+    {
+      "path": "src/constants/utils.ts",
+      "sha256": "7deca05b548e4d2f40ff8cd39616cb3aba92cbc28cfad75ec6defdb22820ca9a"
+    },
+    {
+      "path": "src/core/config.ts",
+      "sha256": "126cd805dff41280e4699f14d017fd6447a5af16e60b85a0c1bcf95aa2dd4aac"
+    },
+    {
+      "path": "src/core/index.ts",
+      "sha256": "f1cf43b81db07a94dcb5b78a29ca8d4b83463e4101c818b6b149ece18b685473"
+    },
+    {
+      "path": "src/core/lifecycle.ts",
+      "sha256": "3021a3087cbf4014561ce877134b545365c1b6f44a379d0da1170407ae9a90fc"
+    },
+    {
+      "path": "src/main.ts",
+      "sha256": "95aecbd577336dc0d6e50adfaf73b5a26b23d01454455b8f3a9e16d41183f786"
+    },
+    {
+      "path": "src/store/playHistory.ts",
+      "sha256": "7531d1577700c5a006c11dd78ea43396a869d778c0461fd34aed79868b8dea91"
+    },
+    {
+      "path": "src/store/user.ts",
+      "sha256": "d87c669f01c83c881faa043dfe603287c327edf984b9256ec85175b0d3581d4a"
+    },
+    {
+      "path": "src/types/response.ts",
+      "sha256": "310a72e846a07cc6a2b9523767ba79605b1e5247d24206e1c80d6e4135ee32c5"
+    },
+    {
+      "path": "src/types/window.d.ts",
+      "sha256": "9aa3a912c70af484f6d19ce3bf51d017e76c280777be5ed6d5db22a7090100be"
+    },
+    {
+      "path": "src/utils/ajax/ajax-hooker.d.ts",
+      "sha256": "a20095d052cf12875b755ceb707f20a0385b1c3660a9cd0f1d9b4b7b1fad5280"
+    },
+    {
+      "path": "src/utils/ajax/ajax-hooker.js",
+      "sha256": "50ce17c7402620ebc6d717383b19125ecf37e4d7e60fc736251b6b4831d5c0a0"
+    },
+    {
+      "path": "src/utils/ajax/index.ts",
+      "sha256": "32eddebfd6ce0411a68174312b14ee8cb9b3871320b8e1cdc1567f799bfb59c2"
+    },
+    {
+      "path": "src/utils/parseParams.ts",
+      "sha256": "4a5a3dc6c71cf5646e2d04d738ba49befda5beb03df4d33e879b1bd1fc82748a"
+    },
+    {
+      "path": "src/utils/wbi-sign.ts",
+      "sha256": "2acbf6d516ae47c85dfb3a6f5439108845eb4418d87ae9b78839fe299eb4fb73"
+    },
+    {
+      "path": "src/utils/web-key.ts",
+      "sha256": "a0c61504fa779418f98a47a4a00a753bfc9a0e90322d8f952b9a38f84b358fbb"
+    },
+    {
+      "path": "src/utils/websocket/intercept.ts",
+      "sha256": "52012580d7fa90d0ef426c20e636fd74fcdfda6c73248039c035a7d863deffb6"
+    },
+    {
+      "path": "src/vite-env.d.ts",
+      "sha256": "8e31358b61a8843fc8ba9e64136638ad1e84c43ca738858a1c7d18a14d9c1db3"
+    },
+    {
+      "path": "src/vite.svg",
+      "sha256": "4a748afd443918bb16591c834c401dae33e87861ab5dbad0811c3a3b4a9214fb"
+    },
+    {
+      "path": "tsconfig.json",
+      "sha256": "02ef806e5da0295d42f71a79d70d325ec5d986f753c65e2a7b9dd33085269612"
+    },
+    {
+      "path": "tsconfig.node.json",
+      "sha256": "f480b6cca8b37c7b47c34e996a1a886740c7e1ad6d2ac404d4f55a4fe8ec362b"
+    },
+    {
+      "path": "vite.config.ts",
+      "sha256": "d0c19b168022bb7941078d9b4b9f7fc261db1cf06f7b4bf0cf2c70e3903a9d53"
+    }
+  ]
+}

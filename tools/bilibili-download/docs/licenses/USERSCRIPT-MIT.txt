@@ -1,0 +1,5 @@
+Original userscript author: 蓝莓蛋挞
+Version: 1.9.2
+License: MIT (as declared in the preserved UserScript header).
+Source: https://greasyfork.org/en/scripts/589878/code
+The original script is preserved verbatim in tools/downloader/berry-589878.user.js.

@@ -1,0 +1,11 @@
+{
+  "source": "tools/beefreely/workspace.local/fetch-comments.mjs",
+  "source_sha256": "311ba79332ec7a88190b6259c716a24d14b7ebc727f6cd6ac8ce49d464bbf33a",
+  "changes": [
+    "replace Git subprocess provenance with fixed source snapshot",
+    "read bundled upstream source paths",
+    "remove historical project commands",
+    "report count mismatch as partial"
+  ],
+  "upstream_sources_unchanged": true
+}

@@ -1,0 +1,76 @@
+{
+  "repository": "https://github.com/WEIFENG2333/AsrTools.git",
+  "commit": "572ac8fb5a4a489babbc1ac681555d002bd2ca1b",
+  "branch": "main",
+  "tracked_source_unchanged": true,
+  "files": [
+    {
+      "path": ".github/ISSUE_TEMPLATE/bug.yaml",
+      "sha256": "179fe6888b274557504d97da94110a48be18a0e0fd6927dd35c27507a1772879"
+    },
+    {
+      "path": ".github/ISSUE_TEMPLATE/feature_request.yaml",
+      "sha256": "af0270c2d4cfabdeb3e5b9ca6fc6b8f4c0989827aaecf029ee26a2130bc29188"
+    },
+    {
+      "path": "LICENSE",
+      "sha256": "230184f60bae2feaf244f10a8bac053c8ff33a183bcc365b4d8b876d2b7f4809"
+    },
+    {
+      "path": "README.md",
+      "sha256": "e2f1a4868d88068131d06662505e9725727906abb392d663d7461cc9c3e8d51a"
+    },
+    {
+      "path": "asr_gui.py",
+      "sha256": "9eef69e501eb161bee7a5c676c567946e60f1d02f72699ec15692b2ed598c785"
+    },
+    {
+      "path": "bk_asr/ASRData.py",
+      "sha256": "919e8b7e4f748409b66e66b195791fcfeb36ab475f8e58dd41cb9c41f27e6423"
+    },
+    {
+      "path": "bk_asr/BaseASR.py",
+      "sha256": "9c98d13f7dafdec79a8ab117cd6f8fc922c1ef69c3900c90cd8b9129f3b38586"
+    },
+    {
+      "path": "bk_asr/BcutASR.py",
+      "sha256": "860687c1f60d33b33d42686cce4843feeabb5205ec72eaf4364375a6506fe730"
+    },
+    {
+      "path": "bk_asr/JianYingASR.py",
+      "sha256": "0f3b36d7574a76c0ca6c00c5fd534f7173fb962e4ecd6113cc12ea39d89589b7"
+    },
+    {
+      "path": "bk_asr/KuaiShouASR.py",
+      "sha256": "370b9efe465394b204da274865e844adac253e2ca004a774ab44e9c830ac3a53"
+    },
+    {
+      "path": "bk_asr/WhisperASR.py",
+      "sha256": "231f92e58791119b10b9333d4259ab7a3e30127bf05612fb7be08d926ff4bc45"
+    },
+    {
+      "path": "bk_asr/__init__.py",
+      "sha256": "588322378e169e4950dd8c068e4b5ae7a1eb890e87c3770260633c35c1a7d8b2"
+    },
+    {
+      "path": "example.py",
+      "sha256": "af6f50149295e702e740d101410df642eb21cdebab474cc229b5af2a2e175030"
+    },
+    {
+      "path": "requirements.txt",
+      "sha256": "b87dd3450a679f720c2f40dbd962854a7288d6d7fdcbad31ecbc2b32365041cb"
+    },
+    {
+      "path": "resources/main_window-1.1.0.png",
+      "sha256": "3320066fb461b2858db0215a675beaadde607edb632628d22de2a93f6c0d3948"
+    },
+    {
+      "path": "resources/test.mp3",
+      "sha256": "cffa5cfabb1f031c22486e3c9295054c730e85c69db166f0c47b26607734ab8f"
+    },
+    {
+      "path": "resources/test.srt",
+      "sha256": "428c86dffc0b1ec4bb07f544d889519793eab2e590617459004164654d277c3b"
+    }
+  ]
+}

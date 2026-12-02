@@ -1,0 +1,1 @@
+迁移测试在含中文和空格的新目录中运行check.cmd，并移除系统Node/Python/Git搜索路径。结果见 ../samples/portability.json。

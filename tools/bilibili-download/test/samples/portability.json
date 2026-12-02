@@ -1,0 +1,20 @@
+{
+  "checked_at": "2026-10-24T10:25:11.944067+00:00",
+  "package": "bilibili-download-win64",
+  "passed": true,
+  "relocated_directory": "D:\\Users\\user\\Downloads\\Tom and Jerry\\test\\lab\\portable-tools-20261024\\移动后 中文 空格\\bilibili-download-win64",
+  "system_node_python_git_removed_from_path": true,
+  "invalid_pythonhome_pythonpath_ignored": false,
+  "startup": {
+    "ok": true,
+    "package": "bilibili-download-win64",
+    "root": "D:\\Users\\user\\Downloads\\Tom and Jerry\\test\\lab\\portable-tools-20261024\\移动后 中文 空格\\bilibili-download-win64",
+    "node": "v24.19.0",
+    "runtime": "D:\\Users\\user\\Downloads\\Tom and Jerry\\test\\lab\\portable-tools-20261024\\移动后 中文 空格\\bilibili-download-win64\\runtime\\node\\node.exe",
+    "externalNodeRequired": false,
+    "externalGitRequired": false
+  },
+  "help_exit_code": 0,
+  "external_runtime_required": false,
+  "target_computer_tested": false
+}

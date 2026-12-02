@@ -1,0 +1,30 @@
+{
+  "checked_at": "2026-10-24T10:25:16.173689+00:00",
+  "package": "video-subtitles-win64",
+  "passed": true,
+  "relocated_directory": "D:\\Users\\user\\Downloads\\Tom and Jerry\\test\\lab\\portable-tools-20261024\\移动后 中文 空格\\video-subtitles-win64",
+  "system_node_python_git_removed_from_path": true,
+  "invalid_pythonhome_pythonpath_ignored": true,
+  "startup": {
+    "ok": true,
+    "root": "D:\\Users\\user\\Downloads\\Tom and Jerry\\test\\lab\\portable-tools-20261024\\移动后 中文 空格\\video-subtitles-win64",
+    "python": "3.14.7",
+    "executable": "D:\\Users\\user\\Downloads\\Tom and Jerry\\test\\lab\\portable-tools-20261024\\移动后 中文 空格\\video-subtitles-win64\\runtime\\python\\python.exe",
+    "prefix": "D:\\Users\\user\\Downloads\\Tom and Jerry\\test\\lab\\portable-tools-20261024\\移动后 中文 空格\\video-subtitles-win64\\runtime\\python",
+    "requests": "2.34.2",
+    "requests_path": "D:\\Users\\user\\Downloads\\Tom and Jerry\\test\\lab\\portable-tools-20261024\\移动后 中文 空格\\video-subtitles-win64\\runtime\\python\\Lib\\site-packages\\requests\\__init__.py",
+    "ffmpeg": "ffmpeg version 9.0.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+    "sys_path": [
+      "D:\\Users\\user\\Downloads\\Tom and Jerry\\test\\lab\\portable-tools-20261024\\移动后 中文 空格\\video-subtitles-win64\\tools\\asrtools",
+      "D:\\Users\\user\\Downloads\\Tom and Jerry\\test\\lab\\portable-tools-20261024\\移动后 中文 空格\\video-subtitles-win64\\runtime\\python\\Lib",
+      "D:\\Users\\user\\Downloads\\Tom and Jerry\\test\\lab\\portable-tools-20261024\\移动后 中文 空格\\video-subtitles-win64\\runtime\\python\\DLLs",
+      "D:\\Users\\user\\Downloads\\Tom and Jerry\\test\\lab\\portable-tools-20261024\\移动后 中文 空格\\video-subtitles-win64\\runtime\\python\\Lib\\site-packages",
+      "D:\\Users\\user\\Downloads\\Tom and Jerry\\test\\lab\\portable-tools-20261024\\移动后 中文 空格\\video-subtitles-win64\\runtime\\python"
+    ],
+    "external_python_required": false,
+    "external_ffmpeg_required": false
+  },
+  "help_exit_code": 0,
+  "external_runtime_required": false,
+  "target_computer_tested": false
+}

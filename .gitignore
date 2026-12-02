@@ -72,3 +72,52 @@ quark-*.png
 # injected into WeChat plus a Python file-queue bridge (docs/quick-start.md,
 # examples/send_text.ps1).
 tools/jqr/
+
+# Work products (2026-12-02): keep tools/, exclude what they generate or bundle.
+work/
+Personal-Agent-Handoff/
+_handoff/
+.archify/
+.claude/
+.tmp-aly/
+project-docs-template/
+project-docs-template.zip
+
+# tools/: source stays, downloaded output and bundled runtimes do not.
+tools/*/output/
+tools/*/runtime/
+tools/*/downloads-*/
+tools/*/*.mp4
+tools/*/*.zip
+tools/kukutool/.session.json
+tools/kukutool/download-info-*.json
+tools/kukutool/test-result*.json
+tools/linuxdo-mcp-guyungy/.venv/
+tools/linuxdo-mcp-guyungy/auth-cache/
+tools/linuxdo-mcp-guyungy/cache/
+tools/helper/.git/
+tools/helper/logs/
+tools/helper/*.log
+tools/helper/bot_config.json
+tools/helper/llm_config.json
+tools/helper/members_config.json
+tools/helper/tts_config.json
+tools/helper/__pycache__/
+tools/jqr/.git/
+tools/jqr/wx_hook_bridge_azzy/
+tools/jqr/wx_hook_bridge/node_modules/
+tools/jqr/wx_hook_bridge/dist/
+tools/jqr/wx_hook_bridge/bridge/control/inject_dlls/
+tools/jqr/wx_hook_bridge/native/build/
+tools/jqr/wx_hook_bridge/native/build-*/
+
+# Bundled binaries inside tools (ffmpeg, packed DLLs). Source and scripts stay;
+# the runtime artefacts are installed per AGENTS.md, not committed.
+tools/**/*.exe
+tools/**/*.dll
+tools/**/*.so
+tools/**/*.dylib
+tools/**/*.pyd
+tools/**/*.node
+tools/**/__pycache__/
+tools/**/node_modules/

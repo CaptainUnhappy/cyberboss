@@ -1,0 +1,10 @@
+{
+  "package": "bilibili-download-win64",
+  "passed": true,
+  "operation": "live direct 720P download using moved package",
+  "video_bytes": 59167231,
+  "sha256": "5f468131ef6c31e378076daed01effc165d136abac50d585cd7371a675564351",
+  "video_and_audio_fully_decoded": true,
+  "system_node_not_in_path": true,
+  "verified_at": "2026-10-24T10:27:56.250116+00:00"
+}

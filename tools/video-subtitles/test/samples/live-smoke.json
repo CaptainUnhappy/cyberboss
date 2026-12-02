@@ -1,0 +1,12 @@
+{
+  "package": "video-subtitles-win64",
+  "passed": true,
+  "operation": "12-second public media clip converted and transcribed through B interface",
+  "segments": 8,
+  "source_media_bytes": 1246675,
+  "audio_bytes": 97267,
+  "raw_result_matches_export": true,
+  "system_python_ffmpeg_not_in_path": true,
+  "human_transcript_reviewed": false,
+  "verified_at": "2026-10-24T10:27:56.253926+00:00"
+}
