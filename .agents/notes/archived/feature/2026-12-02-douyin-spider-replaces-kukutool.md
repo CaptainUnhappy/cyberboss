@@ -1,6 +1,7 @@
 # Agent Note: 抖音抓取换成 DouYin_Spider，kukutool 下线
 
 Status: implemented
+Archived: 2026-12-02
 
 ## Problem
 

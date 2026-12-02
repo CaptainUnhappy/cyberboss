@@ -1,0 +1,9 @@
+{
+  "name": "cyberboss-catbus",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Pinned catbus-cli for Cyberboss tooling (node_modules/runtime are ignored)",
+  "dependencies": {
+    "catbus-cli": "0.3.0"
+  }
+}
