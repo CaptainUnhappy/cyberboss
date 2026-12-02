@@ -1,6 +1,7 @@
 # Agent Note: 抖音链接走 kukutool 本地解析，再进字幕流水线
 
 Status: implemented
+Archived: 2026-12-02
 
 ## Problem
 

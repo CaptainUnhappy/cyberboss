@@ -1,6 +1,7 @@
 {
   "version": 1,
   "files": {
-    "archived/bug-fix/2026-09-18-weflow-self-echo-self-answer.md": "sha256:d32090de3ad46fe535010c66a6f73b402d4955f56fce98bf52c3d1c07d3dfc18"
+    "archived/bug-fix/2026-09-18-weflow-self-echo-self-answer.md": "sha256:d32090de3ad46fe535010c66a6f73b402d4955f56fce98bf52c3d1c07d3dfc18",
+    "archived/feature/2026-11-13-kukutool-douyin.md": "sha256:777862aa37d58b6dead52be5a3fd4062f06ab79c49e4516afc86b236610a0871"
   }
 }
