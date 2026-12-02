@@ -128,3 +128,6 @@ tools/**/node_modules/
 #   tools/helper  <- https://github.com/Prometheus-first/helper (WxBot framework)
 tools/jqr/
 tools/helper/
+
+# Local backup copies of scripts (2026-12-02)
+scripts/*.bak-*
