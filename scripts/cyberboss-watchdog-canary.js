@@ -832,7 +832,7 @@ function buildFailureOutcome(run, error, nowMs) {
     runId: run.runId,
     code,
     certainPredispatch,
-    ...(code === "TARGET_NOT_CONFIRMED" ? { repairable: false } : {}),
+    ...(code === "TARGET_NOT_CONFIRMED" || error?.repairable === false ? { repairable: false } : {}),
     error: error instanceof Error ? error.message : String(error || "unknown canary failure"),
     resumed: Boolean(run.resumed),
     elapsedMs: Math.max(0, nowMs - Number(run.startedAtMs || nowMs)),
@@ -1043,14 +1043,29 @@ async function fetchMessages(config, fetchImpl) {
   const url = new URL("/api/v1/messages", `${config.weflowBaseUrl}/`);
   url.searchParams.set("talker", config.talker);
   url.searchParams.set("limit", String(MESSAGE_LIMIT));
-  const payload = await requestJson(url, {
-    headers: { Authorization: `Bearer ${config.token}` },
-  }, {
-    label: "WeFlow canary messages",
-    timeoutMs: config.requestTimeoutMs,
-    fetchImpl,
-  });
-  return extractMessages(payload);
+  try {
+    const payload = await requestJson(url, {
+      headers: { Authorization: `Bearer ${config.token}` },
+    }, {
+      label: "WeFlow canary messages",
+      timeoutMs: config.requestTimeoutMs,
+      fetchImpl,
+    });
+    return extractMessages(payload);
+  } catch (error) {
+    // The observation transport is not part of the repairable stack. This leg reads the
+    // WeFlow HTTP API, and no mechanical repair starts that app: the watchdog's
+    // Restart/FullRestart path only STOPS WeFlow (measured 2026-10-16: "repair: Stopping
+    // WeFlow process tree PIDs 46580, 18560, 17068, 7332") - the deployment's start path
+    // is gated on the retired WeFlow/UIA stack. Reporting this failure as repairable
+    // therefore buys a FullRestart that cannot fix it and actively makes it worse: it
+    // turned WeFlow's reader rejection (HTTP 500 {"error":"错误码: -101"}, its native
+    // component failing its own policy check on every talker) into "fetch failed" and
+    // kept the canary red. Mark the failure non-repairable so the classifier
+    // (Test-CanaryFailureNonRestartable) blocks the restart and reports the truth.
+    if (error && typeof error === "object") error.repairable = false;
+    throw error;
+  }
 }
 
 async function requestJson(url, init = {}, {

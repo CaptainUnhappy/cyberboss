@@ -62,7 +62,7 @@ function answerNextCommand(root, { ok = true, command = "send_text", message = "
  * It is the transport that can carry a newline, so it is the one a multi-line reply takes.
  * `code` is non-zero on success (docs/api.md §3), which this stub reproduces.
  */
-function startBridgeHttp({ code = 1, msg = "success", answer = true } = {}) {
+function startBridgeHttp({ code = 1, msg = "success", answer = true, identityWxid = "" } = {}) {
   const http = require("node:http");
   const received = [];
   const server = http.createServer((request, response) => {
@@ -75,6 +75,10 @@ function startBridgeHttp({ code = 1, msg = "success", answer = true } = {}) {
         return;
       }
       response.writeHead(200, { "content-type": "application/json" });
+      if (identityWxid && request.url === "/api/userInfo") {
+        response.end(JSON.stringify({ code: 1, msg: "success", data: { wxid: identityWxid, account: "tester" } }));
+        return;
+      }
       response.end(JSON.stringify({ code, msg, data: null }));
     });
   });
@@ -222,10 +226,53 @@ test("probeBridge reports a missing and a stale heartbeat", async () => {
 
 test("sendWeChatBridgeText refuses to run without an injected worker", async () => {
   const root = makeBridgeRoot({ heartbeat: false });
+  // A dead HTTP endpoint as well: the fallback asks the bridge itself before believing the
+  // heartbeat file, and this test is about nobody answering at all.
   await assert.rejects(
-    () => sendWeChatBridgeText({}, { text: "hi", talker: "filehelper", root }),
+    () => sendWeChatBridgeText({}, { text: "hi", talker: "filehelper", root, httpUrl: "http://127.0.0.1:9" }),
     (error) => error.code === "BRIDGE_UNAVAILABLE"
   );
+});
+
+// Measured 2026-11-03: heartbeat.txt had not been written since 06:12Z while the injected
+// hook answered POST /api/userInfo as wxid_ty69l7hjiqt012. The heartbeat is bookkeeping for
+// the FILE queue; refusing on it alone turned a live bridge into hours of dropped replies.
+test("a stale heartbeat with a live HTTP API sends over HTTP instead of refusing", async () => {
+  const root = makeBridgeRoot({ heartbeat: true, ageMs: 60 * 60_000 });
+  const stub = await startBridgeHttp({ identityWxid: "wxid_ty69l7hjiqt012" });
+  try {
+    const result = await sendWeChatBridgeText({}, {
+      text: "reply after a stale heartbeat",
+      talker: "wxid_example",
+      root,
+      httpUrl: stub.url,
+      resolveLabel: (talker) => `label:${talker}`,
+    });
+    assert.equal(result.dispatched, true);
+    assert.equal(result.verified, true);
+    assert.equal(result.provider, "wechat-bridge");
+    const urls = stub.received.map((entry) => entry.url);
+    assert.ok(urls.includes("/api/userInfo"), "the fallback must ask the bridge who it serves");
+    assert.ok(urls.includes("/api/sendTextMsg"), "and then send through the same HTTP API");
+    const outbox = path.join(root, "bridge", "outbox", "next.txt");
+    const queued = fs.existsSync(outbox) ? fs.readFileSync(outbox, "utf8").trim() : "";
+    assert.equal(queued, "", "the dead file queue must not receive the message");
+  } finally {
+    await stub.close();
+  }
+});
+
+test("a body forced over HTTP reports a refused API call instead of folding into the dead queue", async () => {
+  const root = makeBridgeRoot({ heartbeat: true, ageMs: 60 * 60_000 });
+  const stub = await startBridgeHttp({ code: 0, msg: "refused", identityWxid: "wxid_ty69l7hjiqt012" });
+  try {
+    await assert.rejects(
+      () => sendText({ to: "filehelper", text: "plain line", root, httpUrl: stub.url, forceHttp: true, timeoutMs: 2_000 }),
+      (error) => /refused|code=0/i.test(String(error.message)),
+    );
+  } finally {
+    await stub.close();
+  }
 });
 
 test("sendWeChatBridgeText sends, records the echo in the ledger and reports the bridge vocabulary", async () => {

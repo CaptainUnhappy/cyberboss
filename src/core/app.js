@@ -55,6 +55,7 @@ const {
 } = require("./command-registry");
 const { CheckinConfigStore, parseCheckinRangeMinutes, resolveDefaultCheckinRange } = require("./checkin-config-store");
 const { resolvePreferredSenderId, resolvePreferredWorkspaceRoot } = require("./default-targets");
+const { recordServiceEvent } = require("./service-exit-record");
 const { StreamDelivery } = require("./stream-delivery");
 const { ThreadStateStore } = require("./thread-state-store");
 const { DeferredSystemReplyStore } = require("./deferred-system-reply-store");
@@ -90,6 +91,10 @@ const MIN_LONG_POLL_TIMEOUT_MS = 2_000;
 const SESSION_EXPIRED_ERRCODE = -14;
 const RETRY_DELAY_MS = 2_000;
 const BACKOFF_DELAY_MS = 30_000;
+// An expired ilink session is retried slowly: the other inbound sources keep the service
+// doing useful work, so there is nothing to gain from polling a dead session every 2s.
+const SESSION_EXPIRED_RETRY_DELAY_MS = 60_000;
+const SESSION_EXPIRED_LOG_EVERY_ATTEMPTS = 10;
 const MAX_CONSECUTIVE_FAILURES = 3;
 const INBOUND_ACK_CERTAIN_RETRY_DELAY_MS = 750;
 const MAX_INBOUND_STICKER_IMAGE_BATCH = 10;
@@ -103,18 +108,33 @@ const PENDING_INBOUND_COMMIT_RETRY_MAX_MS = 5 * 60_000;
 // at all. Measured 2026-11-19: 12 burst messages from one chat sat undelivered for
 // 40+ minutes with dispatchAttemptCount=0, and only a manual restart replayed them.
 // See .agents/notes/implemented/bug-fix/2026-11-19-pending-inbound-blocked-flush-stall.md
+// A picture upgrade can land after the quiet window closed but before the turn
+// started: measured 2026-11-30, the better 521x358 copy arrived 12 s after the
+// 180x124 preview and the swap was rejected as "too late" at waitedMs=23293, so
+// the model answered from the thumbnail. Image-bearing batches now hold the
+// dispatch (bounded, and only while the reader still marks the picture as a
+// preview) so the upgrade can replace the attachment before the turn is built.
+const PENDING_INBOUND_IMAGE_HOLD_MS = 30_000;
+const PENDING_INBOUND_IMAGE_HOLD_POLL_MS = 3_000;
 const PENDING_INBOUND_BLOCKED_RETRY_BASE_MS = 5_000;
 const PENDING_INBOUND_BLOCKED_RETRY_MAX_MS = 60_000;
 // A runtime turn that has produced no event for this long can no longer deliver a
 // terminal event; treating it as "running" forever blocked the same flush. Delta
 // events refresh the timestamp, so a genuinely long turn keeps itself alive.
-const STALE_RUNNING_THREAD_MS = 30 * 60_000;
+// 30 min -> 10 min on 2026-12-02: the longest observed summary turn was ~3 min, so
+// ten minutes of complete silence is already a dead runtime, not a busy one.
+const STALE_RUNNING_THREAD_MS = 10 * 60_000;
 /**
  * A wedged runtime refuses every prompt with the same error, so surfacing it once
  * per window is enough; a new incident restarts the clock. See
  * shouldNotifyRuntimeFailure.
  */
 const RUNTIME_FAILURE_NOTICE_COOLDOWN_MS = 10 * 60_000;
+// A balance failure is a standing condition, not a flake: until someone tops the
+// account up every single message fails the same way. Measured 2026-11-25: the
+// 10-minute cooldown still filled the chat with one identical ❌ per message
+// burst, so this specific reason only speaks once an hour per binding.
+const RUNTIME_BALANCE_NOTICE_COOLDOWN_MS = 60 * 60_000;
 const WEFLOW_STARTUP_REVOKE_RECONCILE_TIMEOUT_MS = 2_000;
 // Orphaned atomic-write temporaries older than this are collected at startup
 // and then periodically, because this process runs for days at a time.
@@ -444,6 +464,7 @@ class CyberbossApp {
 
     try {
       let consecutiveFailures = 0;
+      let sessionExpiredStreak = 0;
       while (!shutdown.stopped) {
         try {
           this.sweepReplyObligations();
@@ -460,6 +481,7 @@ class CyberbossApp {
           });
           assertWeixinUpdateResponse(response);
           consecutiveFailures = 0;
+          sessionExpiredStreak = 0;
           const messages = sortInboundUpdateMessages(Array.isArray(response?.msgs) ? response.msgs : []);
           for (const message of messages) {
             if (shutdown.stopped) {
@@ -481,7 +503,24 @@ class CyberbossApp {
           }
 
           if (isSessionExpiredError(error)) {
-            throw new Error("The WeChat session has expired. Run `npm run login` again.");
+            // The ilink session is ONE of this service's inbound sources: on this
+            // deployment the operator's chats are served by the direct WeChat DB reader
+            // and replies leave through the injected bridge, and neither of those needs
+            // the session. Throwing here therefore killed the whole service for a
+            // degraded channel - measured 2026-10-30: exit code 1 at 17:21:44Z and again
+            // at 17:31:58Z, with the watchdog restarting it every budget window while
+            // each new instance hit errcode -14 and died the same way within ~80
+            // seconds. That loop only ends when a human re-logs in, and it was paid for
+            // with downtime on the channel that was actually healthy. So: keep serving,
+            // say it loudly (first attempt, then every tenth so the log stays usable)
+            // and back off. A human re-login is still the only way to restore THIS
+            // channel, and the line says so every time it is printed.
+            sessionExpiredStreak += 1;
+            if (shouldLogSessionExpiredAttempt(sessionExpiredStreak)) {
+              console.error(formatSessionExpiredAttempt(sessionExpiredStreak));
+            }
+            await sleep(SESSION_EXPIRED_RETRY_DELAY_MS);
+            continue;
           }
 
           consecutiveFailures += 1;
@@ -640,7 +679,8 @@ class CyberbossApp {
       // rendered, so a preview has to be paid for with one foreground click -
       // only when a preview is actually what arrived, and only once per chat
       // per cooldown.
-      imageUpgrade: this.config.wechatDbImageUpgrade && this.config.wechatCuaEnabled
+      imageUpgrade: this.config.wechatDbImageUpgrade
+        && (this.config.wechatCuaEnabled || this.config.wechatImageUpgradeClick)
         ? (peer) => this.openChatForImageUpgrade(peer)
         : null,
       imageUpgradeWaitMs: this.config.wechatDbImageUpgradeWaitMs,
@@ -908,6 +948,10 @@ class CyberbossApp {
       ...queued,
       attachments: persisted.saved,
       attachmentFailures: [],
+      // Keep the quality marker honest: the hold loop keys off it, and a stale
+      // "thumbnail" label would keep the batch waiting even though the better
+      // copy is already in hand.
+      imageQuality: normalizeText(message?.imageQuality) || normalizeText(queued.imageQuality),
       // The note the reader wrote ("微信只下载了缩略图 …") stops being true the
       // moment the original is in hand.
       text: stripThumbnailNotice(queued.text),
@@ -2500,6 +2544,17 @@ class CyberbossApp {
       this.schedulePendingSharedContentInboundExpiry(scopeKey);
       return false;
     }
+    // Pictures are buffered in the shared-content draft, not the text batch: the
+    // same bounded hold applies here, or a preview would still be promoted into
+    // the prompt before the reader can swap in the better copy (2026-12-01: the
+    // 30-second hold never ran because it only lived in the text flush path).
+    const imageHoldMs = typeof this.resolvePendingInboundImageHoldRemainingMs === "function"
+      ? this.resolvePendingInboundImageHoldRemainingMs(draft)
+      : 0;
+    if (imageHoldMs > 0) {
+      this.schedulePendingSharedContentInboundExpiry(scopeKey, Math.min(PENDING_INBOUND_IMAGE_HOLD_POLL_MS, imageHoldMs));
+      return false;
+    }
 
     this.clearPendingSharedContentInboundTimer(scopeKey);
     const queued = Array.isArray(draft.messages)
@@ -2832,10 +2887,12 @@ class CyberbossApp {
    * filled with the same error line. The failure itself is worth surfacing once -
    * the repetition is not. In-memory on purpose: a restart is a fresh incident.
    */
-  shouldNotifyRuntimeFailure(bindingKey, workspaceRoot) {
+  shouldNotifyRuntimeFailure(bindingKey, workspaceRoot, { messageText = "" } = {}) {
     const key = `${normalizeText(bindingKey)}\u0000${normalizeText(workspaceRoot)}`;
     const nowMs = Date.now();
-    const cooldownMs = RUNTIME_FAILURE_NOTICE_COOLDOWN_MS;
+    const cooldownMs = /insufficient\s+balance/i.test(normalizeText(messageText))
+      ? RUNTIME_BALANCE_NOTICE_COOLDOWN_MS
+      : RUNTIME_FAILURE_NOTICE_COOLDOWN_MS;
     const notices = this.runtimeFailureNoticeAtMs
       || (this.runtimeFailureNoticeAtMs = new Map());
     for (const [candidateKey, seenAtMs] of notices) {
@@ -3036,13 +3093,13 @@ class CyberbossApp {
         console.error(`[cyberboss] repeated runtime handoff failure reply suppressed: ${messageText}`);
         return false;
       }
-      if (!this.shouldNotifyRuntimeFailure(bindingKey, workspaceRoot)) {
+      if (!this.shouldNotifyRuntimeFailure(bindingKey, workspaceRoot, { messageText })) {
         console.error(`[cyberboss] runtime handoff failure notice throttled: ${messageText}`);
         return false;
       }
       await this.channelAdapter.sendText(applyWeFlowInboundReplyRoute({
         userId: prepared.senderId,
-        text: `❌ Request failed\n${messageText}`,
+        text: formatRuntimeFailureReply(messageText),
         contextToken: prepared.contextToken,
         provider: prepared.provider,
       }, prepared)).catch(() => {});
@@ -3488,6 +3545,43 @@ class CyberbossApp {
     return delayMs;
   }
 
+  /**
+   * How long this batch still needs to wait for a better copy of its pictures.
+   *
+   * The reader marks a message whose best local file is a preview by appending a
+   * notice to its text ("微信只下载了缩略图…" / "本地文件未取到…"); the upgrade path
+   * strips that notice when a better copy is swapped in. So: preview notice +
+   * attachment + inside the hold window = keep waiting; anything else = dispatch.
+   * Text-only chatter never holds, and an unreadable picture still answers once
+   * the window expires.
+   */
+  resolvePendingInboundImageHoldRemainingMs(draft, nowMs = Date.now()) {
+    const messages = Array.isArray(draft?.messages) ? draft.messages : [];
+    const upgrading = messages.some((message) => {
+      const attachments = Array.isArray(message?.attachments) ? message.attachments : [];
+      if (!attachments.length) {
+        return false;
+      }
+      const text = `${normalizeText(message?.text)}\n${normalizeText(message?.originalText)}`;
+      return /缩略图|尚未到达|本地文件未取到/u.test(text);
+    });
+    if (!upgrading) {
+      return 0;
+    }
+    const configured = Number(this.config?.pendingInboundImageHoldMs);
+    const holdMs = Number.isFinite(configured) && configured >= 0
+      ? configured
+      : PENDING_INBOUND_IMAGE_HOLD_MS;
+    const baseMs = Number(draft?.lastContentAtMs);
+    if (!Number.isFinite(baseMs) || baseMs <= 0) {
+      // Without a content timestamp there is no window to measure against; holding
+      // with "now" as the base would never expire.
+      return 0;
+    }
+    const remaining = baseMs + holdMs - nowMs;
+    return remaining > 0 ? remaining : 0;
+  }
+
   clearPendingInboundBlockedRetry(scopeKey) {
     const normalizedScopeKey = normalizeText(scopeKey);
     if (normalizedScopeKey) {
@@ -3807,6 +3901,18 @@ class CyberbossApp {
           if (typeof this.schedulePendingInboundFlush === "function") {
             this.schedulePendingInboundFlush(scopeKey);
           }
+          continue;
+        }
+        // Hold an image batch while the reader is still upgrading its preview:
+        // dispatching now would have the model answer from the thumbnail, and the
+        // swap path refuses to start a second turn once this one is running.
+        const imageHoldMs = typeof this.resolvePendingInboundImageHoldRemainingMs === "function"
+          ? this.resolvePendingInboundImageHoldRemainingMs(activeDraft)
+          : 0;
+        if (imageHoldMs > 0) {
+          this.schedulePendingInboundFlush(scopeKey, {
+            retryDelayMs: Math.min(PENDING_INBOUND_IMAGE_HOLD_POLL_MS, imageHoldMs),
+          });
           continue;
         }
         if (this.isTurnDispatchBlocked(activeDraft.bindingKey, activeDraft.workspaceRoot, {
@@ -4872,7 +4978,7 @@ class CyberbossApp {
         if (event.type === "runtime.turn.failed") {
           await this.sendFailureToThread(
             event.payload.threadId,
-            event.payload.text || "❌ Execution failed",
+            event.payload.text || "❌ 执行失败",
             eventReplyTarget,
           );
         }
@@ -5131,7 +5237,7 @@ class CyberbossApp {
     }
     await this.channelAdapter.sendText({
       userId: target.userId,
-      text: normalizeText(text) || "❌ Execution failed",
+      text: formatFailureNotice(text),
       contextToken: target.contextToken,
     }).catch(() => {});
   }
@@ -5583,7 +5689,11 @@ function createShutdownController(onStop) {
     return stoppingPromise;
   };
 
-  const handleSignal = () => {
+  const handleSignal = (signal) => {
+    // Name the signal durably. Without this a `taskkill` or a console close only ever looked
+    // like a plain exit code 0 - or, when the launcher was already gone, like nothing at all
+    // (see src/core/service-exit-record.js and the 2026-11-18 death).
+    recordServiceEvent({ event: "signal", pid: process.pid, signal });
     stop().finally(() => {
       process.exit(0);
     });
@@ -5631,6 +5741,26 @@ function normalizeErrorCode(value) {
   }
   const numeric = Number(value);
   return Number.isFinite(numeric) ? numeric : null;
+}
+
+/**
+ * Should this attempt's session-expired line be printed?
+ *
+ * The poll retries every minute while the session is expired, so printing every attempt
+ * would bury the log; printing only the first would let a long outage look like a blip.
+ * First attempt plus every tenth is the compromise (measured 2026-10-30, when the
+ * previous behaviour was to exit and let the watchdog restart the whole stack).
+ */
+function shouldLogSessionExpiredAttempt(streak) {
+  const value = Math.max(0, Math.floor(Number(streak) || 0));
+  if (value <= 0) { return false; }
+  return value === 1 || value % SESSION_EXPIRED_LOG_EVERY_ATTEMPTS === 0;
+}
+
+function formatSessionExpiredAttempt(streak) {
+  const value = Math.max(1, Math.floor(Number(streak) || 1));
+  return `[cyberboss] The WeChat session has expired. Run \`npm run login\` again. `
+    + `(attempt ${value}; the other inbound sources keep running)`;
 }
 
 function formatErrorMessage(error) {
@@ -5758,7 +5888,58 @@ function listPendingWeFlowRevokes(source, config = {}) {
   });
 }
 
-module.exports = { CyberbossApp, formatDeferredRepliesForRetry, shouldAcknowledgeInbound };
+/**
+ * Localise the failure notice that reaches WeChat.
+ *
+ * Measured 2026-11-25: the model account ran out of balance overnight, every
+ * handoff failed with `Internal error: turn failed: Insufficient Balance
+ * (request_id: …)`, and the raw English string was forwarded verbatim, so the
+ * operator woke up to a wall of "❌ Request failed Internal error: …" texts.
+ * Known upstream reasons now say what to do; the request id is kept for support.
+ */
+const RUNTIME_FAILURE_REASON_TEXT_ZH = [
+  [/insufficient\s+balance/i, "模型账户余额不足，充值后会自动恢复"],
+  [/prompt\s+is\s+already\s+in\s+flight/i, "上一条还在处理中，稍后会自动重试"],
+  [/\btimed?\s*out\b|\btimeout\b/i, "模型响应超时"],
+  [/econnrefused|econnreset|fetch\s+failed|socket\s+hang\s+up/i, "连不上模型服务"],
+];
+
+function formatRuntimeFailureReply(messageText) {
+  const raw = normalizeText(messageText) || "未知错误";
+  const detail = raw.replace(/^Internal error:\s*turn failed:\s*/i, "").trim() || raw;
+  const matched = RUNTIME_FAILURE_REASON_TEXT_ZH.find(([pattern]) => pattern.test(detail));
+  const reason = matched ? matched[1] : detail;
+  const requestId = /request[_ ]?id[:：]\s*([A-Za-z0-9-]+)/i.exec(detail);
+  return requestId
+    ? `❌ 请求失败：${reason}\n请求编号：${requestId[1]}`
+    : `❌ 请求失败：${reason}`;
+}
+
+/**
+ * Failure texts arrive from two directions: the handoff catch (already formatted)
+ * and runtime events such as `runtime.turn.failed`, which forward the upstream
+ * string untouched. This keeps both paths Chinese without double-prefixing.
+ */
+function formatFailureNotice(text) {
+  const raw = normalizeText(text) || "❌ 执行失败";
+  if (/^❌\s*(请求失败|执行失败)/u.test(raw)) {
+    return raw;
+  }
+  if (/insufficient\s+balance|turn failed|prompt\s+is\s+already\s+in\s+flight|timed?\s*out|econnrefused|fetch failed/i.test(raw)) {
+    return formatRuntimeFailureReply(raw);
+  }
+  return raw;
+}
+
+module.exports = {
+  CyberbossApp,
+  formatDeferredRepliesForRetry,
+  shouldAcknowledgeInbound,
+  shouldLogSessionExpiredAttempt,
+  formatSessionExpiredAttempt,
+  formatRuntimeFailureReply,
+  formatFailureNotice,
+};
 
 function parseChannelCommand(text) {
   const normalized = typeof text === "string" ? text.trim() : "";
@@ -6064,16 +6245,16 @@ function buildApprovalResponsePayload(approval, commandName) {
 function buildApprovalResponseText(approval, commandName, approvalResponse) {
   if (approval?.kind === "mcp_tool_call" || approval?.kind === "mcp_elicitation") {
     if (commandName === "always" && isApprovalAcceptResponse(approvalResponse)) {
-      return "💡 Auto-approve enabled for this MCP tool in the current workspace.";
+      return "💡 已对当前工作区的这个 MCP 工具开启自动批准。";
     }
     if (commandName === "yes") {
-      return "✅ This request has been approved.";
+      return "✅ 已批准这次请求。";
     }
-    return "❌ This request has been cancelled.";
+    return "❌ 已取消这次请求。";
   }
   return commandName === "always"
-    ? "💡 Auto-approve enabled for this command prefix in the current workspace."
-    : (commandName === "yes" ? "✅ This request has been approved." : "❌ This request has been denied.");
+    ? "💡 已对当前工作区的这个命令前缀开启自动批准。"
+    : (commandName === "yes" ? "✅ 已批准这次请求。" : "❌ 已拒绝这次请求。");
 }
 
 function isApprovalAcceptResponse(approvalResponse) {

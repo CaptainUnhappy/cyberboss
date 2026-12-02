@@ -1148,6 +1148,58 @@ test("an unconfirmed exact Azzy search target fails closed and is marked non-res
   assert.equal(waiting.repairable, false);
 });
 
+// Measured 2026-10-16: WeFlow's reader answered HTTP 500 {"error":"错误码: -101"} for
+// every talker (its native component fails its own policy check), so the canary could
+// not observe anything. The failure was reported repairable, and the mechanical repair
+// answered with a FullRestart that only STOPS WeFlow - it never starts it again - so the
+// next attempt failed with "fetch failed" and the canary stayed red while the stack was
+// churned. The reader is not part of the repairable stack: say so.
+test("a reader-side canary failure is non-restartable, never a restart order", async (t) => {
+  const stateDir = createTempDir(t);
+  const config = createConfig(stateDir);
+  let sends = 0;
+  const fetchImpl = async (url, init = {}) => {
+    const parsedUrl = new URL(url);
+    if (parsedUrl.pathname === "/api/v1/messages") {
+      return jsonResponse({ error: "错误码: -101" }, 500);
+    }
+    if (parsedUrl.pathname === "/api/send") {
+      sends += 1;
+      const body = JSON.parse(init.body);
+      const runId = body.text.match(/trigger=([0-9a-f-]{36})/u)[1];
+      atomicWriteJson(path.join(config.runsDir, runId, "trigger-dispatch-started.json"), {
+        version: 1,
+        runId,
+      });
+      return jsonResponse({
+        dispatched: true,
+        verified: true,
+        localId: "701",
+        targetVerified: true,
+        selectedContact: config.contact,
+        verifiedTalker: config.talker,
+      });
+    }
+    throw new Error(`unexpected URL: ${parsedUrl}`);
+  };
+
+  const result = await runScheduledCanary(config, { fetchImpl, sleep: async () => {} });
+  assert.equal(result.healthy, false);
+  assert.equal(result.code, "CANARY_HTTP_ERROR");
+  assert.equal(result.repairable, false, "the reader is not part of the repairable stack");
+  assert.equal(result.certainPredispatch, true, "the reader is what refused, so nothing was typed");
+  assert.equal(sends, 0, "the run stops before dispatching when the reader cannot be read");
+
+  const schedule = JSON.parse(fs.readFileSync(config.scheduleFile, "utf8"));
+  assert.equal(schedule.lastStatus, "failed");
+  assert.equal(schedule.lastRepairable, false);
+  assert.match(schedule.lastError, /-101/u);
+
+  const waiting = await runScheduledCanary(config, { fetchImpl, sleep: async () => {} });
+  assert.equal(waiting.action, "waiting_retry");
+  assert.equal(waiting.repairable, false);
+});
+
 test("a persisted reply target mismatch stops the run without retrying UI dispatch", async (t) => {
   const stateDir = createTempDir(t);
   const config = createConfig(stateDir);

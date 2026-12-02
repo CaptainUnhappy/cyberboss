@@ -233,7 +233,7 @@ const PROJECT_TOOLS = [
   },
   {
     name: "cyberboss_channel_send_file_any",
-    description: "Send any local file (video, document, archive) to the current WeChat chat as a real attachment. This drives the personal-account bridge, so it works even when the official bot channel cannot reply. Files outside the shared outbound directory are copied there first.",
+    description: "Send any local file to the current WeChat chat. Images go out as real picture bubbles, videos as playable video messages, everything else as a file attachment. Drives the personal-account bridge.",
     shortHint: "Send any local file to the current WeChat user.",
     topics: ["channel"],
     inputSchema: {
@@ -245,13 +245,45 @@ const PROJECT_TOOLS = [
       },
       additionalProperties: false,
     },
-    async handler({ services, args }) {
-      const result = await services.channelFileOutbound.sendToCurrentChat(args);
-      const verified = result.verified === true;
+    async handler({ services, args, context }) {
+      // One writer, one ledger. This used to drive the WeFlow UIA bridge, which this
+      // deployment retired: the tool failed, callers improvised by POSTing to the
+      // injected bridge themselves, and every picture arrived as a FILE (appmsg
+      // type 6, measured 2026-10-22) while bypassing the echo ledger. channelFile
+      // goes through the channel adapter, which routes pictures to
+      // /api/sendImagesMsg and records the echo the inbox needs.
+      const result = await services.channelFile.sendToCurrentChat({ filePath: args.filePath }, context);
       return {
-        text: verified
-          ? `File sent and confirmed in WeChat: ${result.fileName}`
-          : `File handed to the WeChat bridge but not confirmed yet: ${result.stagedPath}`,
+        text: `File sent: ${result.filePath}`,
+        data: result,
+      };
+    },
+  },
+  {
+    name: "cyberboss_get_original_image",
+    description: "Fetch the ORIGINAL (HD) copy of a picture the user sent in this chat. WeChat only downloads the HD version when the message is opened, so the picture delivered with the message is often the sender compressed copy; this tool makes the client download the HD copy and returns the local path to read. Use it whenever the user asks for the original or the screenshot on hand looks too small.",
+    shortHint: "Fetch the original HD picture for this chat.",
+    topics: ["channel", "media"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        localId: { type: "string", description: "Optional message localId of the picture; omit for the newest picture in this chat." },
+        waitMs: { type: "integer", description: "How long to wait for the client to finish downloading the HD copy (default 12000)." },
+      },
+      additionalProperties: false,
+    },
+    async handler({ services, args, context }) {
+      const result = await services.originalImage.fetchOriginal({
+        senderId: context?.senderId || "",
+        localId: args.localId || "",
+        waitMs: args.waitMs,
+      });
+      const where = result.path || "(no local file)";
+      const size = result.width && result.height ? `${result.width}x${result.height}` : "unknown size";
+      return {
+        text: result.hd
+          ? `Original picture ready (${size}): ${where}`
+          : `HD copy did not arrive; best available is ${size}: ${where}`,
         data: result,
       };
     },

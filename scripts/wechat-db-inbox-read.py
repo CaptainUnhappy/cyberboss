@@ -471,8 +471,26 @@ def derive_image_keys(account_name: str) -> list:
     """Candidate (aes_key, xor_key) pairs for this account."""
     wxid_base = account_name.rsplit("_", 1)[0] if account_name.count("_") > 1 else account_name
     uins = []
-    kvcomm = Path(os.environ.get("APPDATA", "")) / "Tencent" / "xwechat" / "net" / "kvcomm"
-    if kvcomm.is_dir():
+    # 多账号时 kvcomm 里只有部分账号的 uin，缺失的账号用环境变量补：
+    #   CYBERBOSS_WECHAT_IMAGE_UINS=246794235,3472089850
+    for extra in (os.environ.get("CYBERBOSS_WECHAT_IMAGE_UINS") or "").split(","):
+        extra = extra.strip()
+        if extra.isdigit():
+            uins.append(int(extra))
+    # Multi-instance WeChat keeps one network profile per client: net/kvcomm for the
+    # first client, net_1/kvcomm and net_2/kvcomm for the others. Reading only the
+    # first one meant the second account's uin never entered the candidate list, so
+    # every picture received by that account failed with "no image key decrypted this
+    # file" (measured 2026-11-30: Ally's uin 246794235 lived in net_1 while net/
+    # only carried Azzy's 3472089850).
+    kvcomm_root = Path(os.environ.get("APPDATA", "")) / "Tencent" / "xwechat"
+    kvcomm_dirs = []
+    if kvcomm_root.is_dir():
+        for child in sorted(kvcomm_root.glob("net*")):
+            candidate = child / "kvcomm"
+            if candidate.is_dir():
+                kvcomm_dirs.append(candidate)
+    for kvcomm in kvcomm_dirs:
         for entry in kvcomm.iterdir():
             for pattern in (r"key_0_(\d{9,11})_", r"key_(\d{9,11})_\d+_", r"monitordata_(\d{9,11})_"):
                 match = re.search(pattern, entry.name)
@@ -493,7 +511,7 @@ def _folder_holds_md5(folder: Path, md5: str) -> bool:
     """
     if not folder.is_dir():
         return False
-    for suffix in ("", "_h", "_t"):
+    for suffix in ("", "_b", "_h", "_t"):
         try:
             if next(folder.glob(f"*/Img/{md5}{suffix}.dat"), None) is not None:
                 return True
@@ -538,6 +556,10 @@ class MediaResolver:
         self.stats = {"resolved": 0, "missing": 0, "keyFailures": 0, "ffmpeg": 0, "thumbnailOnly": 0,
                       "blankFrames": 0, "noSource": 0, "waitedMs": 0, "lastReason": "", "lastChosen": "",
                       "videoThumbs": 0, "videos": 0, "videoMissing": 0, "files": 0, "fileMissing": 0}
+        # HD fetch requests already issued (key -> monotonic seconds), so a 2 s poll
+        # cannot queue the same download thirty times.
+        self._hd_requests = {}
+        self._hd_request_ttl_s = 1800
         # Facts about what was chosen for one picture, so `summarize_message` can
         # report them on the MESSAGE. A single `last_quality` field on the resolver
         # was a bug waiting to happen: the moment a snapshot holds two pictures the
@@ -863,6 +885,19 @@ class MediaResolver:
         }
         size = f"{width}x{height}" if width and height else "unknown"
         self.stats["lastChosen"] = f"{source or '(none)'} {size} ({quality})"
+        # An HD copy that landed AFTER the message was delivered: the app still
+        # holds the old plain-name path, so refresh that file too. A re-read of
+        # the message then sees the real picture instead of the 64x800 preview
+        # (measured 2026-10-22: the bot kept answering with the tiny copy while
+        # the HD sat next to it under a different name).
+        try:
+            if source.endswith("_h.dat") and path:
+                stem = Path(source).name[: -len("_h.dat")]
+                target = self.cache_dir / f"{stem}{Path(path).suffix}"
+                if target.is_file() and target.stat().st_size != Path(path).stat().st_size:
+                    target.write_bytes(Path(path).read_bytes())
+        except OSError:
+            pass
 
     def _pick_variant(self, md5: str, folders: list, months: list):
         """Best variant among the ones on disk right now -> (best, notes).
@@ -907,7 +942,7 @@ class MediaResolver:
                 continue
             candidates.append({
                 "area": area,
-                "rank": ("", "_h", "_t").index(suffix),
+                "rank": ("", "_b", "_h", "_t").index(suffix),
                 "suffix": suffix,
                 "extension": extension,
                 "decoded": decoded,
@@ -957,6 +992,47 @@ class MediaResolver:
             except OSError:
                 continue
         return folders
+
+    def request_hd_download(self, msgid, md5="", create_time=0, max_age_s=7200):
+        """Ask the injected bridge to make the client fetch this picture HD copy.
+
+        WeChat keeps the sender compressed copy on disk (<md5>.dat) and downloads the
+        HD variant (<md5>_h.dat) only when the message is opened. The bridge can start
+        that download without any UI: outbox command type 27 with dl_type=3
+        (measured 2026-10-22: 1,488,053 B landed where hdlength declared 1,488,022).
+
+        Deduped per picture for 30 minutes, skipped when the outbox already holds a
+        command (the text sender owns that file and must not be clobbered), and only
+        for recent messages - old history is not worth a download.
+        """
+        if not msgid:
+            return False
+        key = str(md5 or msgid)
+        now = time.monotonic()
+        last = self._hd_requests.get(key)
+        if last is not None and now - last < self._hd_request_ttl_s:
+            return False
+        if create_time:
+            age = time.time() - create_time
+            if age > max_age_s or age < -60:
+                return False
+        root = os.environ.get("CYBERBOSS_WECHAT_BRIDGE_ROOT") or str(
+            Path(__file__).resolve().parent.parent / "tools" / "jqr" / "wx_hook_bridge")
+        outbox = Path(root) / "bridge" / "outbox" / "next.txt"
+        try:
+            if outbox.exists() and outbox.stat().st_size > 0:
+                return False
+            outbox.parent.mkdir(parents=True, exist_ok=True)
+            seq = str(int(time.time() * 1000))
+            line = "\t".join([seq, "27", str(msgid), "3", "1", "1", "8000", "260"])
+            temp = outbox.with_suffix(".tmp")
+            temp.write_text(line, encoding="utf-8")
+            os.replace(temp, outbox)
+        except OSError:
+            return False
+        self._hd_requests[key] = now
+        self.stats["hdRequested"] = self.stats.get("hdRequested", 0) + 1
+        return True
 
     def resolve_card_image(self, folders: list, indices: list, declared_size: int = 0):
         """Picture of a merged-forward card -> (path, failure reason).
@@ -1327,9 +1403,15 @@ class MediaResolver:
         return "", f"{title} is not on disk yet (WeChat downloads it on demand)"
 
     def _variant_files(self, md5: str, folders: list, months: list) -> dict:
-        """Every `<md5>*_?.dat` on disk right now, keyed by suffix ("" / "_h" / "_t")."""
+        """Every `<md5>*_?.dat` on disk right now, keyed by suffix ("" / "_b" / "_h" / "_t").
+
+        `_b` is WeChat 4.x's "big" copy: measured 2026-12-02, a picture from Azzy
+        had `_t` 108x180, `_b` 297x500, `_h` 681x1143 and a `.dat` that ffmpeg
+        could not read at all. Ignoring `_b` would have thrown away a usable variant
+        whenever it is the only readable full-size copy.
+        """
         found = {}
-        for suffix in ("", "_h", "_t"):
+        for suffix in ("", "_b", "_h", "_t"):
             for month in months:
                 for folder in folders:
                     candidate = folder / month / "Img" / f"{md5}{suffix}.dat"
@@ -1359,7 +1441,7 @@ class MediaResolver:
             # What the name promises has to be there: an `md5.png` claims the
             # original, so `""`/`_h` must exist; an `md5_thumb.jpg` claims the
             # preview, which is `_t` alone.
-            needed = ("_t",) if stem.endswith("_thumb") else ("", "_h")
+            needed = ("_t",) if stem.endswith("_thumb") else ("", "_b", "_h")
             if not any(suffix in sources for suffix in needed):
                 continue
             for extension in (".png", ".jpg", ".gif", ".webp", ".bmp"):
@@ -1571,6 +1653,17 @@ def summarize_message(row: dict, my_wxid: str, talker: str, media: "MediaResolve
         match = re.search(rb"[0-9a-fA-F]{32}", packed)
         md5 = match.group(0).decode("ascii").lower() if match else ""
         path, reason = media.resolve_image(md5, talker, create_time)
+        # WeChat only downloads the HD copy when the message is opened; ask the
+        # bridge to start it so the next poll can hand over the real picture
+        # instead of the sender compressed copy.
+        try:
+            hd_match = re.search(r'hdlength="([0-9]+)"', raw or "")
+            hd_len = int(hd_match.group(1)) if hd_match else 0
+            hd_source = str((media.resolution or {}).get("source") or "")
+            if hd_len > 0 and not hd_source.endswith("_h.dat"):
+                media.request_hd_download(row.get("server_id"), md5, create_time=create_time)
+        except Exception:
+            pass
         # The facts belong to THIS picture: `media.resolution` is set by the call
         # above, so a snapshot holding several pictures cannot report one of them
         # under another's quality.

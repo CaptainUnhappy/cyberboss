@@ -408,6 +408,56 @@ function Invoke-TaskkillProcessTree {
   }
 }
 
+function Get-ServiceExitHistoryPath {
+  $stateDir = [string]$env:CYBERBOSS_STATE_DIR
+  if ([string]::IsNullOrWhiteSpace($stateDir)) {
+    $stateDir = Join-Path $HOME ".cyberboss"
+  }
+  return (Join-Path $stateDir "service-exit-history.jsonl")
+}
+
+function Add-ServiceExitStopRecord {
+  param(
+    [string]$Label = "",
+    [int]$PidValue = 0,
+    [string]$Reason = "service-stop"
+  )
+
+  # Record WHO ended the process, BEFORE it is killed.
+  #
+  # taskkill does not run the child's JS exit handlers, so a deliberate stop and a
+  # spontaneous death both used to leave exactly one trace: the next instance's
+  # `started` record. Measured 2026-11-30: eleven `started` lines and not a single
+  # `exited`/`signal`, which made every repair restart look like a mystery death.
+  # The same file the app writes (src/core/service-exit-record.js) gets a `stopped`
+  # line here, so `started -> stopped -> started` means "we restarted it" and
+  # `started -> started` means "it vanished on its own".
+  try {
+    $path = Get-ServiceExitHistoryPath
+    $directory = Split-Path -Parent $path
+    if (-not (Test-Path -LiteralPath $directory)) {
+      New-Item -ItemType Directory -Force -Path $directory | Out-Null
+    }
+    $record = [ordered]@{
+      version = 1
+      event   = "stopped"
+      pid     = $PidValue
+      code    = $null
+      signal  = ""
+      at      = (Get-Date).ToUniversalTime().ToString("o")
+      detail  = "$Reason component=$Label"
+    }
+    Add-Content -LiteralPath $path -Value ($record | ConvertTo-Json -Compress) -Encoding UTF8
+    $lines = @(Get-Content -LiteralPath $path -ErrorAction SilentlyContinue)
+    if ($lines.Count -gt 200) {
+      $lines = $lines[($lines.Count - 200)..($lines.Count - 1)]
+      Set-Content -LiteralPath $path -Value $lines -Encoding UTF8
+    }
+  } catch {
+    Write-Host "service exit stop record failed: $($_.Exception.Message)"
+  }
+}
+
 function Stop-VerifiedPidValue {
   param(
     [Parameter(Mandatory = $true)][string]$Label,
@@ -441,6 +491,7 @@ function Stop-VerifiedPidValue {
   }
 
   Write-Host "Stopping $Label process tree rooted at PID $pidValue ..."
+  Add-ServiceExitStopRecord -Label $Label -PidValue $pidValue -Reason "service-stop"
   $gracefulTaskkill = Invoke-TaskkillProcessTree -PidValue $pidValue
   if ($null -eq $gracefulTaskkill) {
     # taskkill is expected on Windows, but retain a narrow fallback for

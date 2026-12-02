@@ -37,6 +37,21 @@ Status: implemented
   - 出站复测：`{"dispatched":true,"verified":true,"message":"send_text ok"}`。
 - 调度验证：任务注册后 `Interval=PT2M`，`Start-ScheduledTask` 单次运行 `LastTaskResult=0`；看门狗 05:59 那轮日志出现 `hook guard exit=0 healthy wxid=wxid_ty69l7hjiqt012`（内嵌调用可用）。
 
+## 2026-11-30 增补：心跳陈旧也算不健康
+
+2026-11-30 现场出现第三种半死状态：`/api/userInfo` 仍以 pin 身份应答，钩子守护判 healthy，
+但 worker 心跳文件已经 24 分钟没刷新，bridge 每次发送都打
+`bridge heartbeat is stale (1215471ms > 15000ms); ... sending over HTTP`。
+
+- 判据从"身份对不对"扩展为"身份对 **且** 心跳新鲜"：`Get-HookGuardDecision` 新增
+  `-HeartbeatAgeSeconds` 与 `-HeartbeatStaleRepairSeconds`（配置项 `HeartbeatRepairSeconds = 120`），
+  心跳超过 120 秒即判 `inject`，原因写成 `worker heartbeat is stale (...s)`。
+- 心跳文件不存在时传 `-1`，视为"未启用该判据"，避免文件缺失导致每 2 分钟重注一次。
+- `-Mode Status` 输出新增 `heartbeatAgeSeconds`，一眼能看出是"活着但心跳不动"还是"真死了"。
+- 实测：11:24:03 计划任务按新判据尝试重注失败（`WxBridgeWorker active confirmation` 10s 超时），
+  11:24:36 重试成功，随后 HTTP 与心跳同时恢复（`heartbeat age 0.3s`）。
+- 局限：注入本身偶发失败，守护会按冷却与每小时 6 次预算重试；一次失败不等于永久失效。
+
 ## Alternatives considered
 
 - **只把钩子检查挂在看门狗里（最初的实现）**：最强理由是零新增调度面，看门狗本来每轮都要触网探测。否掉的原因：现场任务实际是 `PT15M`，钩子掉线后最长 15 分钟发不出消息；而且这条链路要求看门狗本身健康，钩子故障却可能让看门狗把整个栈判成不健康而触发重启。

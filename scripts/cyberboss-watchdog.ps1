@@ -44,6 +44,7 @@ $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $ProjectEnvFile = Join-Path $ProjectRoot ".env"
 $ServiceScript = Join-Path $PSScriptRoot "cyberboss-service.ps1"
 $HookGuardScript = Join-Path $PSScriptRoot "cyberboss-hook-guard.ps1"
+$EnvCheckScript = Join-Path $PSScriptRoot "cyberboss-env-check.ps1"
 $CanaryScript = Join-Path $PSScriptRoot "cyberboss-watchdog-canary.js"
 $ModelCanaryScript = Join-Path $PSScriptRoot "cyberboss-watchdog-model-canary.js"
 $RestartNotificationScript = Join-Path $PSScriptRoot "cyberboss-watchdog-restart-notification.js"
@@ -4100,14 +4101,49 @@ function Complete-VerifiedRepair {
   Write-WatchdogLog "repair verified healthy"
 }
 
+function Test-WatchdogActivityBootstrapPending {
+  param(
+    [Parameter(Mandatory = $true)]$Snapshot,
+    [string[]]$Ignored = @()
+  )
+
+  # Is the only thing still wrong the activity snapshot of an app that has not finished
+  # booting? That is recovery in progress, never evidence that the repair failed.
+  # Measured 2026-10-19: the watchdog's Restart brought the core up at 02:00:12, and at
+  # 02:00:52 - the moment the 30s wait expired - the pipeline-activity file still
+  # belonged to the dead instance (pid 33724, updatedAt 01:32:14) because the new one
+  # had not reached its first write (dsh-acp runtime + db reader + voice model).
+  # The snapshot read `activity.healthy=false` (activity_pid_mismatch), the repair was
+  # recorded repair_failed with ineffectiveRepairCount=1, and the next same-fault
+  # repair would have escalated to FullRestart - which stops WeFlow and the bridge.
+  if (-not $Snapshot.cyberboss.alive) { return $false }
+  $remaining = @(Get-WatchdogFailedComponents -Snapshot $Snapshot |
+    Where-Object { @($Ignored) -notcontains $_ })
+  return $remaining.Count -eq 1 -and [string]$remaining[0] -eq "activity"
+}
+
 function Wait-WatchdogInfrastructureRecovery {
   param(
     [ValidateRange(1, 120)][int]$TimeoutSeconds = 30,
+    # The app writes its pipeline-activity snapshot only AFTER bootstrap, and that
+    # bootstrap can outlast the restart budget. Measured 2026-10-19: 40s after the
+    # launcher started, the file still described the DEAD instance (pid 33724,
+    # updatedAt 01:32:14) while the replacement core (pid 42520) was already alive, so
+    # the wait timed out at 30s, the repair was recorded as repair_failed and
+    # ineffectiveRepairCount went to 1 - escalating the next same-fault repair to
+    # FullRestart (which additionally stops WeFlow) for a restart that had worked.
+    [ValidateRange(0, 300)][int]$ActivityBootstrapGraceSeconds = 120,
     [switch]$IgnoreMainDelivery,
     [switch]$IgnoreReplyObligations
   )
 
-  $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+  $startedAt = Get-Date
+  $deadline = $startedAt.AddSeconds($TimeoutSeconds)
+  $activityDeadline = $startedAt.AddSeconds($TimeoutSeconds + $ActivityBootstrapGraceSeconds)
+  $ignored = @()
+  if ($IgnoreMainDelivery) { $ignored += "mainDelivery" }
+  if ($IgnoreReplyObligations) { $ignored += "replyObligations" }
+  $effectiveDeadline = $deadline
   do {
     $candidate = Get-HealthSnapshot
     if (Test-SnapshotInfrastructureHealthy `
@@ -4116,8 +4152,15 @@ function Wait-WatchdogInfrastructureRecovery {
         -IgnoreReplyObligations:$IgnoreReplyObligations) {
       return $candidate
     }
-    if ((Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-  } while ((Get-Date) -lt $deadline)
+    # Recovery in progress is not a failed repair: keep waiting while the only thing
+    # missing is the snapshot the new instance has not written yet.
+    $effectiveDeadline = if (Test-WatchdogActivityBootstrapPending -Snapshot $candidate -Ignored $ignored) {
+      $activityDeadline
+    } else {
+      $deadline
+    }
+    if ((Get-Date) -lt $effectiveDeadline) { Start-Sleep -Milliseconds 500 }
+  } while ((Get-Date) -lt $effectiveDeadline)
   return $candidate
 }
 
@@ -4333,6 +4376,18 @@ try {
       }
     } catch {
       Write-WatchdogLog "hook guard threw: $($_.Exception.Message)"
+    }
+  }
+
+  # 2026-11-30: environment guard — is the state dir still the D: junction, are the
+  # three scheduled tasks enabled, and is the pid file pointing at a live bridge?
+  # The check logs its own verdict and only writes to the watchdog log when the
+  # verdict flips, so this wrapper stays silent in the normal case.
+  if ($Mode -ne "Status" -and (Test-Path -LiteralPath $EnvCheckScript -PathType Leaf)) {
+    try {
+      & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $EnvCheckScript -Mode Once -InvokedBy "watchdog" | Out-Null
+    } catch {
+      Write-WatchdogLog "env check threw: $($_.Exception.Message)"
     }
   }
 

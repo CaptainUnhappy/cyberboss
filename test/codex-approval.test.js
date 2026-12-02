@@ -277,7 +277,7 @@ test("handleApprovalCommand sends MCP elicitation responses back through the run
       action: "accept",
     },
   }]);
-  assert.deepEqual(sent, ["✅ This request has been approved."]);
+  assert.deepEqual(sent, ["✅ 已批准这次请求。"]);
 });
 
 test("handleApprovalCommand enables persistent Codex MCP tool approval from WeChat", async () => {
@@ -353,5 +353,5 @@ test("handleApprovalCommand enables persistent Codex MCP tool approval from WeCh
     workspaceRoot: "/workspace",
     commandTokens: ["mcp_tool", "notes_server", "note_create"],
   }]);
-  assert.deepEqual(sent, ["💡 Auto-approve enabled for this MCP tool in the current workspace."]);
+  assert.deepEqual(sent, ["💡 已对当前工作区的这个 MCP 工具开启自动批准。"]);
 });

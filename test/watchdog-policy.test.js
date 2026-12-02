@@ -491,6 +491,40 @@ test("routine canary requires five minutes of desktop input idle and fails close
 // confirmed twice and executed a Restart at 04:14Z that stopped the 8776 bridge for
 // nothing; the same fingerprint woke the repair session again at 05:59Z while the
 // channel was verified healthy.
+// Measured 2026-10-19: the watchdog's Restart brought the core up at 02:00:12, and the
+// post-repair wait expired at 02:00:52 - 40s later - while the pipeline-activity file
+// still described the DEAD instance (pid 33724, updatedAt 01:32:14), because the new one
+// had not reached its first write yet. The repair was recorded repair_failed with
+// ineffectiveRepairCount=1, which escalates the next same-fault repair to FullRestart.
+test("a restarted app whose only missing snapshot is its activity file is recovering, not failed", {
+  skip: process.platform !== "win32",
+}, (t) => {
+  const stateDir = tempDir(t);
+  const row = (activity, extra = "") => `[pscustomobject]@{healthy=$false;cyberboss=[pscustomobject]@{alive=$true};appServer=[pscustomobject]@{alive=$true;ready=$true};weflow=[pscustomobject]@{ready=$true};uiaBridge=[pscustomobject]@{alive=$true;health=$true;ready=$true};weixin=[pscustomobject]@{alive=${extra || "$true"}};sendSource='azzy';inboxQueue=[pscustomobject]@{healthy=$true;pendingCount=0;outgoingPoll=[pscustomobject]@{ready=$true;healthy=$true}};pendingInbound=[pscustomobject]@{healthy=$true;pendingCount=0};deferredReplies=[pscustomobject]@{healthy=$true;pendingCount=0};replyObligations=[pscustomobject]@{healthy=$true;openCount=0};mainDelivery=[pscustomobject]@{healthy=$true};activity=${activity}}`;
+  const result = invokeLibrary([
+    `$booting=${row("[pscustomobject]@{healthy=$false;reason='activity_pid_mismatch'}")};`,
+    `$deadCore=${row("[pscustomobject]@{healthy=$false;reason='activity_pid_mismatch'}")};$deadCore.cyberboss=[pscustomobject]@{alive=$false};`,
+    `$otherFault=${row("[pscustomobject]@{healthy=$false;reason='activity_pid_mismatch'}", "$false")};`,
+    `$healthyActivity=${row("[pscustomobject]@{healthy=$true;reason=''}")};`,
+    `$ignoredDelivery=${row("[pscustomobject]@{healthy=$false;reason='activity_pid_mismatch'}")};$ignoredDelivery.mainDelivery=[pscustomobject]@{healthy=$false};`,
+    "$value=[ordered]@{booting=(Test-WatchdogActivityBootstrapPending -Snapshot $booting);deadCore=(Test-WatchdogActivityBootstrapPending -Snapshot $deadCore);otherFault=(Test-WatchdogActivityBootstrapPending -Snapshot $otherFault);healthyActivity=(Test-WatchdogActivityBootstrapPending -Snapshot $healthyActivity);ignored=(Test-WatchdogActivityBootstrapPending -Snapshot $ignoredDelivery -Ignored @('mainDelivery'));notIgnored=(Test-WatchdogActivityBootstrapPending -Snapshot $ignoredDelivery)};$value|ConvertTo-Json -Compress",
+  ].join(" "), stateDir);
+
+  assert.equal(result.booting, true, "a live core with only the activity snapshot missing is still booting");
+  assert.equal(result.deadCore, false, "a dead core is a real failure, not a boot in progress");
+  assert.equal(result.otherFault, false, "any other unhealthy component makes it a real failure");
+  assert.equal(result.healthyActivity, false, "nothing to wait for once the snapshot is there");
+  assert.equal(result.ignored, true, "the wait's own ignore switches must be honoured");
+  assert.equal(result.notIgnored, false);
+
+  const source = fs.readFileSync(watchdogPath, "utf8");
+  assert.match(
+    source,
+    /ActivityBootstrapGraceSeconds[\s\S]+?Test-WatchdogActivityBootstrapPending -Snapshot \$candidate -Ignored \$ignored/u,
+    "the recovery wait must extend its budget for that case only",
+  );
+});
+
 test("a canary that was not probed this heartbeat is unverified, never a fresh failure", {
   skip: process.platform !== "win32",
 }, (t) => {

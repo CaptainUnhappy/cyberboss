@@ -128,6 +128,20 @@ test("config reads the pinned account, the deny list and the guard knobs", (t) =
   assert.ok(result.state.endsWith(path.join("state", "cyberboss-hook-guard.json")), result.state);
 });
 
+test("a stale worker heartbeat forces a re-inject even while the HTTP API answers", () => {
+  const output = invokeLibrary([
+    "$cases = [ordered]@{}",
+    "$cases.fresh = (Get-HookGuardDecision -Backend 'bridge' -Pin 'wxid_pin' -Identity @{ wxid = 'wxid_pin' } -TargetPresent $true -HeartbeatAgeSeconds 3).action",
+    "$cases.stale = (Get-HookGuardDecision -Backend 'bridge' -Pin 'wxid_pin' -Identity @{ wxid = 'wxid_pin' } -TargetPresent $true -HeartbeatAgeSeconds 900).action",
+    "$cases.disabled = (Get-HookGuardDecision -Backend 'bridge' -Pin 'wxid_pin' -Identity @{ wxid = 'wxid_pin' } -TargetPresent $true -HeartbeatAgeSeconds -1).action",
+    "$cases | ConvertTo-Json -Compress",
+  ].join("; "));
+  const cases = JSON.parse(output);
+  assert.equal(cases.fresh, "healthy");
+  assert.equal(cases.stale, "inject", "HTTP answering is not proof the worker is alive");
+  assert.equal(cases.disabled, "healthy", "a missing heartbeat file must not force a repair loop");
+});
+
 test("the hourly window counts only recent attempts", () => {
   const output = invokeLibrary([
     [

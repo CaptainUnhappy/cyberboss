@@ -5,6 +5,7 @@ const { ChannelFileOutboundService } = require("../services/channel-file-outboun
 const { ChannelFileService } = require("../services/channel-file-service");
 const { DiaryService } = require("../services/diary-service");
 const { MemoryService } = require("../services/memory-service");
+const { OriginalImageService } = require("../services/original-image-service");
 const { ReminderService } = require("../services/reminder-service");
 const { StickerService } = require("../services/sticker-service");
 const { SystemMessageService } = require("../services/system-message-service");
@@ -34,6 +35,7 @@ function createProjectTooling(config, options = {}) {
     reminder: new ReminderService({ config, sessionStore }),
     system: new SystemMessageService({ config, sessionStore }),
     channelFile,
+    originalImage: new OriginalImageService({ config }),
     channelFileOutbound,
     sticker: new StickerService({ config, channelAdapter, sessionStore, channelFileService: channelFile }),
     timeline: new TimelineService({ config, timelineIntegration, sessionStore }),

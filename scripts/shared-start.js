@@ -10,6 +10,27 @@ const {
   ensureBridgeNotRunning,
 } = require("./shared-common");
 
+/**
+ * One line describing how the service child ended.
+ *
+ * The launcher is the only process that learns this, and it used to discard it: it
+ * removed the pid file and re-raised the child's exit code (or signal) without writing
+ * anything. Measured twice - 2026-10-19T01:32Z and 2026-10-23T08:51Z - the service's own
+ * log stops mid-tick, its stderr holds no fatal error, and Windows records neither an
+ * Application Error nor a WER report for node.exe, so both deaths were unattributable.
+ * The difference a line here makes: `signal=...` means something terminated the process
+ * from outside (or the OS did), `code=...` means it chose to end, and either way the
+ * watchdog's next report can say which.
+ */
+function formatServiceChildExit({ pid, code, signal, at } = {}) {
+  const when = at || new Date().toISOString();
+  const pidText = pid === null || pid === undefined || pid === "" ? "unknown" : String(pid);
+  const how = signal
+    ? `signal=${signal}`
+    : `code=${code === null || code === undefined ? "unknown" : code}`;
+  return `[cyberboss] service child pid=${pidText} exited at ${when} ${how}`;
+}
+
 async function main() {
   const runtime = process.env.CYBERBOSS_RUNTIME || "codex";
   console.log(`starting shared bridge runtime=${runtime}`);
@@ -57,6 +78,7 @@ async function main() {
   });
 
   child.on("exit", (code, signal) => {
+    console.error(formatServiceChildExit({ pid: child.pid, code, signal }));
     cleanup();
     if (signal) {
       process.kill(process.pid, signal);
@@ -66,7 +88,11 @@ async function main() {
   });
 }
 
-main().catch((error) => {
-  console.error(error.message || String(error));
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(error.message || String(error));
+    process.exit(1);
+  });
+}
+
+module.exports = { formatServiceChildExit };

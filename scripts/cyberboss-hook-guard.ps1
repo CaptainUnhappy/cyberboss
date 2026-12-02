@@ -140,6 +140,7 @@ function Get-HookGuardConfig {
     MaxAttemptsPerHour = $maxAttempts
     VerifyTimeoutSeconds = $verifySeconds
     HeartbeatStaleSeconds = 15
+    HeartbeatRepairSeconds = 120
   }
 }
 
@@ -291,6 +292,8 @@ function Get-HookGuardDecision {
     [int]$CooldownSeconds = 300,
     [string]$LastOutcome = "",
     [bool]$Force = $false,
+    [double]$HeartbeatAgeSeconds = -1,
+    [int]$HeartbeatStaleRepairSeconds = 120,
     [datetime]$NowUtc = [datetime]::UtcNow
   )
 
@@ -300,7 +303,8 @@ function Get-HookGuardDecision {
   if ([string]::IsNullOrWhiteSpace($Pin)) {
     return [pscustomobject][ordered]@{ action = "missing_pin"; reason = "pinned wxid is empty"; cooldownRemainingSeconds = 0 }
   }
-  if ((Get-IdentityWxid -Identity $Identity) -eq $Pin) {
+  $heartbeatStale = $HeartbeatAgeSeconds -ge 0 -and $HeartbeatAgeSeconds -gt $HeartbeatStaleRepairSeconds
+  if ((Get-IdentityWxid -Identity $Identity) -eq $Pin -and -not $heartbeatStale) {
     return [pscustomobject][ordered]@{ action = "healthy"; reason = "hook serves the pinned account"; cooldownRemainingSeconds = 0 }
   }
   if (-not $TargetPresent) {
@@ -319,7 +323,12 @@ function Get-HookGuardDecision {
       }
     }
   }
-  return [pscustomobject][ordered]@{ action = "inject"; reason = "hook identity is not the pinned account"; cooldownRemainingSeconds = 0 }
+  $injectReason = if ($heartbeatStale) {
+    "worker heartbeat is stale ($([math]::Round($HeartbeatAgeSeconds, 1))s); the client may answer over HTTP but the injected worker stopped refreshing"
+  } else {
+    "hook identity is not the pinned account"
+  }
+  return [pscustomobject][ordered]@{ action = "inject"; reason = $injectReason; cooldownRemainingSeconds = 0 }
 }
 function Read-HookGuardState {
   param([Parameter(Mandatory = $true)][string]$Path)
@@ -550,15 +559,26 @@ try {
     $identity = Get-HookIdentityWithRetry -ProbeUrl $config.ProbeUrl
   }
 
+  # A live HTTP answer is not proof that the injected worker is healthy: on
+  # 2026-11-30 the heartbeat had not been refreshed for 24 minutes while
+  # /api/userInfo still answered as the pinned account, and every send logged
+  # "bridge heartbeat is stale ... sending over HTTP". Treat a stale heartbeat as
+  # a repair trigger so the scheduled guard heals that half-dead state too.
+  $heartbeatAgeSeconds = -1
+  if (Test-Path -LiteralPath $config.HeartbeatFile) {
+    $heartbeatAgeSeconds = ((Get-Date) - (Get-Item -LiteralPath $config.HeartbeatFile).LastWriteTime).TotalSeconds
+  }
+  $heartbeatStale = $heartbeatAgeSeconds -ge 0 -and $heartbeatAgeSeconds -gt $config.HeartbeatRepairSeconds
+
   $targetPresent = $false
   $rows = @()
-  if ($config.Backend -eq "bridge" -and ((Get-IdentityWxid -Identity $identity) -ne $config.Pin -or $Mode -eq "Status")) {
+  if ($config.Backend -eq "bridge" -and ((Get-IdentityWxid -Identity $identity) -ne $config.Pin -or $heartbeatStale -or $Mode -eq "Status")) {
     $rows = @(Get-InjectorRows -Config $config)
     $targetPresent = Test-HookTargetPresent -Rows $rows -Pin $config.Pin
   }
 
   $attemptsInWindow = Get-AttemptsInWindow -Attempts @($state.attempts) -NowUtc $nowUtc -WindowMinutes 60
-  $decision = Get-HookGuardDecision -Backend $config.Backend -Pin $config.Pin -Identity $identity -TargetPresent $targetPresent -LastAttemptAtUtc (ConvertTo-UtcDateOrNull -Value $state.lastAttemptAt) -AttemptsInWindow $attemptsInWindow -MaxAttemptsPerWindow $config.MaxAttemptsPerHour -CooldownSeconds $config.CooldownSeconds -LastOutcome $state.lastOutcome -Force:($Mode -eq "Repair") -NowUtc $nowUtc
+  $decision = Get-HookGuardDecision -Backend $config.Backend -Pin $config.Pin -Identity $identity -TargetPresent $targetPresent -LastAttemptAtUtc (ConvertTo-UtcDateOrNull -Value $state.lastAttemptAt) -AttemptsInWindow $attemptsInWindow -MaxAttemptsPerWindow $config.MaxAttemptsPerHour -CooldownSeconds $config.CooldownSeconds -LastOutcome $state.lastOutcome -Force:($Mode -eq "Repair") -HeartbeatAgeSeconds $heartbeatAgeSeconds -HeartbeatStaleRepairSeconds $config.HeartbeatRepairSeconds -NowUtc $nowUtc
 
   if ($Mode -eq "Status") {
     $accountText = ""
@@ -572,6 +592,7 @@ try {
       identity = (Get-IdentityWxid -Identity $identity)
       identityAccount = $accountText
       targetPresent = $targetPresent
+      heartbeatAgeSeconds = [math]::Round($heartbeatAgeSeconds, 1)
       clients = @($rows)
       attemptsInWindow = $attemptsInWindow
       lastAttemptAt = $state.lastAttemptAt

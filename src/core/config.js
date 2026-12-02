@@ -97,6 +97,11 @@ function readConfig() {
     systemMessageQueueFile: path.join(stateDir, "system-message-queue.json"),
     pendingInboundQueueFile: path.join(stateDir, "pending-inbound.json"),
     pendingInboundQuietWindowMs: readNonNegativeIntEnv("CYBERBOSS_PENDING_INBOUND_QUIET_WINDOW_MS") ?? 15_000,
+    // How long an image batch may wait for the reader to replace a preview with a
+    // better copy before the turn is built (0 disables the hold). Measured
+    // 2026-11-30: the 521x358 copy landed 12 s after the 180x124 preview, i.e.
+    // after the 15 s quiet window but well inside this budget.
+    pendingInboundImageHoldMs: readNonNegativeIntEnv("CYBERBOSS_PENDING_INBOUND_IMAGE_HOLD_MS") ?? 30_000,
     // Startup sweep: acknowledged-but-undelivered inbounds older than this are
     // retired into the dedup list instead of replayed on every boot (0 disables).
     // Default imported from the store so the two cannot drift.
@@ -169,7 +174,10 @@ function readConfig() {
     wechatDbPythonCommand: readTextEnv("CYBERBOSS_WECHAT_DB_PYTHON") || "python",
     // One reader request's budget. Long enough for a snapshot copy/decrypt while
     // WeChat holds the database; see worker.js DEFAULT_REQUEST_TIMEOUT_MS.
-    wechatDbReaderTimeoutMs: readIntEnv("CYBERBOSS_WECHAT_DB_READER_TIMEOUT_MS") || 45_000,
+    // Bumped 45s -> 120s after 2026-11-30: the first poll after a reboot has to
+    // rebuild every snapshot, overran 45s, and each SIGTERM threw the warm cache
+    // away - 54 restarts in under two hours while nothing was delivered.
+    wechatDbReaderTimeoutMs: readIntEnv("CYBERBOSS_WECHAT_DB_READER_TIMEOUT_MS") || 120_000,
     // Which conversations to watch. Display names or wxids both work; the reader
     // resolves either. Empty falls back to the WeFlow inbox scope, which the
     // operator has already curated, rather than to "every conversation on the
@@ -213,6 +221,12 @@ function readConfig() {
     // distinguishes "unset" (undefined) from "explicitly off" (false).
     wechatDbImageUpgrade: readOptionalBoolEnv("CYBERBOSS_WECHAT_DB_IMAGE_UPGRADE") !== false,
     wechatDbImageUpgradeWaitMs: readIntEnv("CYBERBOSS_WECHAT_DB_IMAGE_UPGRADE_WAIT_MS") || 2_500,
+    // Dedicated switch for the "click the conversation so WeChat downloads the
+    // original" upgrade, so it can run without enabling the whole CUA stack
+    // (inbox polling, writer, foreground sending) - measured 2026-12-01: CUA is
+    // off here, imageUpgrade was therefore null, and every picture stayed a
+    // 175x210 preview. Off by default because each click costs the foreground.
+    wechatImageUpgradeClick: readBoolEnv("CYBERBOSS_WECHAT_IMAGE_UPGRADE_CLICK"),
     // Two kinds of message arrive in a state only the CLIENT can complete, and both are
     // completed by a CLICK - there is no "wait for it" like there is for a picture:
     // a received VIDEO is downloaded when it is played, and a MERGED-FORWARD CARD's

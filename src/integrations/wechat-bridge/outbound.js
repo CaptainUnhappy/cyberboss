@@ -1,4 +1,4 @@
-"use strict";
+﻿"use strict";
 
 /**
  * Bridge-backed text sender.
@@ -26,6 +26,7 @@ const {
   sendFileViaHttp,
   sendImageViaHttp,
   probeBridge,
+  fetchBridgeIdentity,
   resolveBridgeRoot,
   wireTextFor,
   toWireText,
@@ -93,29 +94,55 @@ async function sendWeChatBridgeText(config = {}, {
   const chat = chatLabel || resolveLabel(recipient, { fallback: recipient || DEFAULT_TALKER });
 
   const health = probeBridge({ root });
+  let forceHttp = false;
   if (!health.available) {
-    const error = new Error(`wechat-bridge unavailable: ${health.reason}`);
-    error.code = "BRIDGE_UNAVAILABLE";
-    error.bridgeRoot = health.root;
-    throw error;
+    // The heartbeat file is bookkeeping written by the file-protocol worker; the injected
+    // hook itself answers a JSON API (`POST /api/userInfo`, `POST /api/sendTextMsg`), and
+    // that API is what the account pin - and the watchdog's hook guard - already
+    // interrogate. Measured 2026-11-03: heartbeat.txt had not been written since 06:12Z
+    // while POST http://127.0.0.1:19088/api/userInfo answered
+    // {"code":1,"msg":"success","data":{"wxid":"wxid_ty69l7hjiqt012",...}}, so every reply
+    // was refused with BRIDGE_UNAVAILABLE for hours - a live bridge declared dead by a
+    // stale file. Ask the bridge itself before believing the file, and if it answers, send
+    // over HTTP instead of dropping the message.
+    let identity = null;
+    try {
+      identity = await fetchBridgeIdentity({ url: httpUrl });
+    } catch (error) {
+      identity = { ok: false, reason: String(error?.message || error), wxid: "" };
+    }
+    if (!identity.ok) {
+      const error = new Error(
+        `wechat-bridge unavailable: ${health.reason}; `
+        + `the bridge's HTTP API did not answer either: ${identity.reason || "identity unavailable"}`,
+      );
+      error.code = "BRIDGE_UNAVAILABLE";
+      error.bridgeRoot = health.root;
+      throw error;
+    }
+    forceHttp = true;
+    console.log(
+      `[cyberboss] bridge heartbeat is stale (${health.reason}); `
+      + `its HTTP API answers as ${identity.wxid || "the pinned account"}, sending over HTTP`,
+    );
   }
 
   // The hook lives inside ONE WeChat process, and that process is the identity every reply
-  // leaves from. With more than one client logged in on this desktop (多开) the worker can sit
+  // leaves from. With more than one client logged in on this desktop (澶氬紑) the worker can sit
   // in the wrong account - the heartbeat stays fresh and the send still "succeeds", so nothing
   // downstream can tell. Ask the bridge who it serves before anything is written; `strict`
   // (the default) throws BRIDGE_WRONG_ACCOUNT / BRIDGE_ACCOUNT_UNVERIFIED instead of sending
   // as somebody else.
-  // Note: 多开下的账号 pin 与 fail-closed 选择见 .agents/notes/implemented/bug-fix/2026-10-15-bridge-hook-serves-pinned-account.md
+  // Note: 澶氬紑涓嬬殑璐﹀彿 pin 涓?fail-closed 閫夋嫨瑙?.agents/notes/implemented/bug-fix/2026-10-15-bridge-hook-serves-pinned-account.md
   await assertBridgeAccount({ root, url: httpUrl });
 
-  const result = await sendText({ to: recipient, text: content, root: resolveBridgeRoot(root), timeoutMs, httpUrl });
+  const result = await sendText({ to: recipient, text: content, root: resolveBridgeRoot(root), timeoutMs, httpUrl, forceHttp });
 
   // Record before returning - the inbound reader must know this text is ours by the time the
   // next poll happens (see the module comment). Echo attribution has to land in the SAME ledger
   // the readers query: app.js hands "ledger: sharedLedger" to both the db worker and the Cua
   // inbox, so a record anywhere else (or nowhere) makes the bot answer its own message -
-  // measured 2026-10-13 as a "处理中" reply loop.
+  // measured 2026-10-13 as a "澶勭悊涓? reply loop.
   //
   // The key matters too: the db reader matches with `peer = displayName || chatUsername`, the Cua
   // reader with the conversation label. Rather than guess which one this caller will be read back
@@ -127,7 +154,7 @@ async function sendWeChatBridgeText(config = {}, {
   // record. Guessing here from the input text is what the 2026-10-14 orphan acks came from:
   // `wireTextFor(content)` answers "verbatim" for a multi-line body even when that send then
   // fell back to the file queue and landed folded, so the row could never be attributed and the
-  // bot answered itself with "处理中" (measured 2026-10-14, 美女 10:19 / 柳毓琳 22:22). The
+  // bot answered itself with "澶勭悊涓? (measured 2026-10-14, 缇庡コ 10:19 / 鏌虫瘬鐞?22:22). The
   // reader compares the row verbatim (`SentLedger.matches` = equality or prefix), so the ledger
   // gets the client's own answer rather than a second opinion about it.
   const wireText = String(result.wireText ?? wireTextFor(content));
@@ -162,10 +189,10 @@ async function sendWeChatBridgeText(config = {}, {
  * path must not invent a second vocabulary. What differs is the echo key.
  *
  * A file row comes back from the database reader as `kind=file` with an empty body and the name
- * in `title` (scripts/wechat-db-inbox-read.py: `text = "" if title else "[文件]"`). The ledger
+ * in `title` (scripts/wechat-db-inbox-read.py: `text = "" if title else "[鏂囦欢]"`). The ledger
  * therefore gets the FILE NAME, under both keys a reader can use - the resolved chat label and the
  * raw wxid - exactly like the text sender records under both. Without this the send is read back
- * as operator input and the bot answers its own file (measured 2026-10-18 on 柳毓琳).
+ * as operator input and the bot answers its own file (measured 2026-10-18 on 鏌虫瘬鐞?.
  *
  * @param {object} config         bot config (unused today; kept for signature parity)
  * @param {object} options
@@ -226,7 +253,7 @@ async function sendWeChatBridgeFile(config = {}, {
   }
 
   // Same identity gate as the text sender: the hook lives inside ONE client process, and with
-  // 多开 running the worker can sit in a different account - the heartbeat stays fresh, the send
+  // 澶氬紑 running the worker can sit in a different account - the heartbeat stays fresh, the send
   // still "succeeds", and the reply leaves from the wrong identity (measured 2026-10-15).
   await assertBridgeAccount({ root, url: httpUrl });
 
@@ -277,7 +304,7 @@ async function sendWeChatBridgeFile(config = {}, {
  *
  * Same result vocabulary as the file sender, with one honest difference: a picture row cannot be
  * attributed by name or body - WeChat stores it under a hash of its own payload, and the reader
- * reports an empty body (measured 2026-10-18: source md5 2f3397a3…, stored 59649bf2…). So the echo
+ * reports an empty body (measured 2026-10-18: source md5 2f3397a3鈥? stored 59649bf2鈥?. So the echo
  * goes into the ledger as a ONE-SHOT media token for this conversation, which the read side
  * consumes on the next outgoing picture row (see `SentLedger.consumeMedia`). Consume-once keeps
  * the blast radius at a single row even if the operator sends their own photo seconds later.

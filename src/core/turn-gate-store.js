@@ -14,7 +14,12 @@
  * in-flight work from a leak instead of treating both as busy forever.
  */
 
-const DEFAULT_STALE_GATE_MS = 30 * 60_000;
+// A gate is released when its turn ends; this is the leak backstop. Measured
+// 2026-12-02: a turn finished at 09:23:01 but its gate stayed pending, so every
+// later message for that window sat in pending-inbound with dispatchAttemptCount=0
+// until the bridge was restarted. 5 minutes unblocks a leak quickly while leaving
+// room for the genuinely long turns (video summaries run 1-3 minutes).
+const DEFAULT_STALE_GATE_MS = 5 * 60_000;
 
 class TurnGateStore {
   constructor({ now = () => Date.now(), staleAfterMs = DEFAULT_STALE_GATE_MS } = {}) {

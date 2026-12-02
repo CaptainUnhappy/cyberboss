@@ -674,6 +674,11 @@ async function sendText({
   now = Date.now,
   contactDbPath: contactDb = "",
   httpUrl = "",
+  // Send over the bridge's JSON API even when the body is a single line. Set by the
+  // caller when the file protocol is provably dead (see the stale-heartbeat fallback in
+  // outbound.js): the outbox record would otherwise be written into a queue nobody
+  // drains and the send would time out instead of reaching the conversation.
+  forceHttp = false,
 } = {}) {
   // Labels are resolved to a wxid through contact.db before anything is written; an unresolvable
   // label raises BRIDGE_BAD_RECIPIENT so the caller can pick a driver that resolves labels itself.
@@ -683,7 +688,7 @@ async function sendText({
   let note = "";
 
   // Text with a break: the file record cannot hold it, so it goes over the bridge's JSON API.
-  if (needsHttpTransport(content)) {
+  if (forceHttp || needsHttpTransport(content)) {
     try {
       return await sendTextViaHttp({
         to: recipient,
@@ -695,7 +700,10 @@ async function sendText({
       });
     } catch (error) {
       // A one-line reply still beats no reply, so fall back to the file path - but never
-      // silently: the fold is part of the result the caller logs and reports.
+      // silently: the fold is part of the result the caller logs and reports. When the
+      // caller DEMANDED HTTP because the file queue is provably dead, falling back would
+      // just hand the text to a queue nobody drains - report the failure instead.
+      if (forceHttp) { throw error; }
       content = toWireText(content, "text");
       note = `; multi-line text folded (bridge http unavailable: ${error.message})`;
     }

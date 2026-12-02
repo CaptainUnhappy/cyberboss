@@ -258,9 +258,12 @@ class WechatDbInboxSource {
    * the acknowledgement ("处理中") waits with it. It must not: the operator's rule
    * is "the formal reply may be late, the acknowledgement may not".
    */  async upgradeThumbnailImages(snapshots, { maxWaitMs = 0, sessionMs = 0 } = {}) {
-    if (!this.imageUpgrade) {
-      return snapshots;
-    }
+    // The CLICK is optional; the DISK WATCH is not. Without a CUA writer there is
+    // still a good chance the client downloads the HD copy on its own (measured
+    // 2026-12-02 09:25: the 108x180 preview landed with the message and
+    // `<md5>_h.dat` 681x1143 followed 17 s later), and a passive re-read is the
+    // only thing that catches it.
+    const clickUpgrade = typeof this.imageUpgrade === "function" ? this.imageUpgrade : null;
     const stale = snapshots.filter((snapshot, index) => (
       Array.isArray(snapshot?.messages)
       && snapshot.messages.some((message) => normalizeText(message?.imageQuality) === "thumbnail")
@@ -280,8 +283,14 @@ class WechatDbInboxSource {
         // ONE foreground click per picture per cooldown. The waiting that follows
         // is re-reading, not re-opening: the conversation is already on screen, so
         // the client is downloading what it is going to download.
-        const opened = await this.imageUpgrade(peer, talker);
-        if (opened !== false) {
+        let canRead = true;
+        if (clickUpgrade) {
+          const opened = await clickUpgrade(peer, talker);
+          if (opened === false) {
+            canRead = false;
+          }
+        }
+        if (canRead) {
           this.markUpgradeAttempt(index, snapshot);
           for (;;) {
             // The gap has to exceed the reader's own wait budget
@@ -744,7 +753,14 @@ class WechatDbInboxSource {
 
   isUpgradeCoolingDown(index, snapshot) {    const key = normalizeText(snapshot?.talker) || normalizeText(snapshot?.chatUsername) || String(index);
     const last = Number(this.imageUpgradeAt.get(key) || 0);
-    return Date.now() - last < this.imageUpgradeCooldownMs;
+    // Without a click the only cost is one short re-read, and the copy can land at
+    // any moment (measured: +17 s). The 30 s click cooldown made the passive watch
+    // sleep through exactly the window it exists for, so it polls every few seconds
+    // instead; with a click the foreground cost keeps the long cooldown.
+    const cooldown = typeof this.imageUpgrade === "function"
+      ? this.imageUpgradeCooldownMs
+      : Math.min(this.imageUpgradeCooldownMs, 3_000);
+    return Date.now() - last < cooldown;
   }
 
   markUpgradeAttempt(index, snapshot) {
